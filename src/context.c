@@ -4,6 +4,9 @@
 #include "types.h"
 #include "utils.h"
 #include "wtf.h"
+#ifdef WTF_EXPERIMENTAL_ICE
+#include "ice.h"
+#endif
 
 wtf_result_t wtf_context_create(const wtf_context_config_t* config, wtf_context_t** context)
 {
@@ -23,6 +26,9 @@ wtf_result_t wtf_context_create(const wtf_context_config_t* config, wtf_context_
     }
 
     memset(ctx, 0, sizeof(*ctx));
+#ifdef WTF_EXPERIMENTAL_ICE
+    atomic_init(&ctx->ice_runtime, 0);
+#endif
     ctx->config = *config;
     atomic_init(&ctx->log_level, (int)config->log_level);
     ctx->log_callback = config->log_callback;
@@ -95,6 +101,10 @@ void wtf_context_destroy(wtf_context_t* context)
     if (client) {
         wtf_client_destroy((wtf_client_t*)client);
     }
+
+#ifdef WTF_EXPERIMENTAL_ICE
+    wtf_ice_runtime_destroy(ctx);
+#endif
 
     mtx_lock(&ctx->mutex);
 

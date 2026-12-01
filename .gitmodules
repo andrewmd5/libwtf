@@ -5,3 +5,7 @@
 [submodule "deps/googletest"]
 	path = deps/googletest
 	url = https://github.com/google/googletest.git
+[submodule "libjuice"]
+	path = deps/libjuice
+	url = https://github.com/paullouisageneau/libjuice.git
+	ignore = dirty

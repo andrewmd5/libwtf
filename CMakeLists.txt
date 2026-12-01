@@ -49,6 +49,7 @@ option(WTF_BUILD_SAMPLES "Build sample applications" OFF)
 option(WTF_BUILD_CPP "Build C++23 wrapper examples and tests" OFF)
 option(WTF_ENABLE_LOGGING "Enable logging support" ON)
 option(WTF_USE_EXTERNAL_MSQUIC "Use an external msquic installation" OFF)
+option(WTF_EXPERIMENTAL_ICE "Enable experimental ICE and live path migration" OFF)
 set(WTF_QUIC_BACKEND "msquic" CACHE STRING "QUIC implementation: msquic or network")
 set_property(CACHE WTF_QUIC_BACKEND PROPERTY STRINGS msquic network)
 if(NOT WTF_QUIC_BACKEND MATCHES "^(msquic|network)$")
@@ -57,6 +58,14 @@ endif()
 option(WTF_APPLY_BUNDLED_MSQUIC_PATCHES "Apply libwtf patches to the bundled msquic submodule" ON)
 option(WTF_ENABLE_COVERAGE "Build tests with coverage instrumentation" OFF)
 option(BUILD_SHARED_LIBS "Build shared libraries" ON)
+
+if(WTF_EXPERIMENTAL_ICE)
+    if(NOT WTF_QUIC_BACKEND STREQUAL "msquic" OR WTF_USE_EXTERNAL_MSQUIC)
+        message(FATAL_ERROR "WTF_EXPERIMENTAL_ICE requires the bundled MsQuic backend")
+    endif()
+    add_compile_definitions(WTF_EXPERIMENTAL_ICE=1)
+    include(cmake/ExperimentalIce.cmake)
+endif()
 
 if(WTF_ENABLE_COVERAGE)
     if(NOT WTF_BUILD_TESTS)
@@ -248,56 +257,22 @@ else()
     endif()
 
     set(WTF_MSQUIC_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/msquic)
-
-    # Patch the msquic submodule in place. Submodule dirtiness is silenced via
-    # `submodule.msquic.ignore = dirty` in .gitmodules, so the patched working
-    # tree never shows up as a change in this repo or its parents.
+    set(WTF_MSQUIC_PATCHES)
     if(WTF_APPLY_BUNDLED_MSQUIC_PATCHES)
-        find_package(Git QUIET)
-        if(NOT Git_FOUND)
-            message(FATAL_ERROR "Git is required to apply bundled MsQuic patches")
-        endif()
+        list(APPEND WTF_MSQUIC_PATCHES
+            0001-align-reliable-reset-and-silent-shutdown.patch
+            0002-count-pending-sends-in-reliable-offset.patch)
+    endif()
+    if(WTF_EXPERIMENTAL_ICE)
+        list(APPEND WTF_MSQUIC_PATCHES 0003-experimental-ice-bindings.patch)
+    endif()
 
-        set(WTF_BUNDLED_MSQUIC_PATCHES
-            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/msquic/0001-align-reliable-reset-and-silent-shutdown.patch"
-            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/msquic/0002-count-pending-sends-in-reliable-offset.patch"
-        )
-
-        foreach(WTF_BUNDLED_MSQUIC_PATCH IN LISTS WTF_BUNDLED_MSQUIC_PATCHES)
-            execute_process(
-                COMMAND ${GIT_EXECUTABLE} apply --reverse --check ${WTF_BUNDLED_MSQUIC_PATCH}
-                WORKING_DIRECTORY ${WTF_MSQUIC_SOURCE_DIR}
-                RESULT_VARIABLE WTF_BUNDLED_MSQUIC_PATCH_ALREADY_APPLIED
-                OUTPUT_QUIET
-                ERROR_QUIET
-            )
-
-            if(WTF_BUNDLED_MSQUIC_PATCH_ALREADY_APPLIED EQUAL 0)
-                message(STATUS "Bundled MsQuic patch already applied: ${WTF_BUNDLED_MSQUIC_PATCH}")
-            else()
-                execute_process(
-                    COMMAND ${GIT_EXECUTABLE} apply --check ${WTF_BUNDLED_MSQUIC_PATCH}
-                    WORKING_DIRECTORY ${WTF_MSQUIC_SOURCE_DIR}
-                    RESULT_VARIABLE WTF_BUNDLED_MSQUIC_PATCH_CAN_APPLY
-                    OUTPUT_QUIET
-                    ERROR_QUIET
-                )
-                if(NOT WTF_BUNDLED_MSQUIC_PATCH_CAN_APPLY EQUAL 0)
-                    message(FATAL_ERROR
-                        "Bundled MsQuic patch no longer applies cleanly: "
-                        "${WTF_BUNDLED_MSQUIC_PATCH}. Update or remove the patch."
-                    )
-                endif()
-                execute_process(
-                    COMMAND ${GIT_EXECUTABLE} apply ${WTF_BUNDLED_MSQUIC_PATCH}
-                    WORKING_DIRECTORY ${WTF_MSQUIC_SOURCE_DIR}
-                    RESULT_VARIABLE WTF_BUNDLED_MSQUIC_PATCH_RESULT
-                )
-                if(NOT WTF_BUNDLED_MSQUIC_PATCH_RESULT EQUAL 0)
-                    message(FATAL_ERROR "Failed to apply bundled MsQuic patch: ${WTF_BUNDLED_MSQUIC_PATCH}")
-                endif()
-                message(STATUS "Applied bundled MsQuic patch: ${WTF_BUNDLED_MSQUIC_PATCH}")
-            endif()
+    if(WTF_MSQUIC_PATCHES)
+        find_package(Git REQUIRED)
+        include(cmake/VendorPatches.cmake)
+        foreach(patch IN LISTS WTF_MSQUIC_PATCHES)
+            wtf_apply_vendor_patch("${WTF_MSQUIC_SOURCE_DIR}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/msquic/${patch}")
         endforeach()
     endif()
 
@@ -323,7 +298,7 @@ else()
     endif()
     
     set(MSQUIC_LIBRARIES msquic)
-    set(MSQUIC_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/msquic/src/inc)
+    set(MSQUIC_INCLUDE_DIRS ${WTF_MSQUIC_SOURCE_DIR}/src/inc)
 endif()
 
 if(WIN32)
@@ -346,9 +321,16 @@ else()
     endif()
 endif()
 
+set(WTF_DARWIN_EXPORTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/export/darwin/exports.txt")
+set(WTF_LINUX_EXPORTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/export/linux/exports.txt")
+set(WTF_WINDOWS_EXPORTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/export/windows/wtf.def.in")
+if(WTF_EXPERIMENTAL_ICE)
+    wtf_ice_exports(WTF_DARWIN_EXPORTS WTF_LINUX_EXPORTS WTF_WINDOWS_EXPORTS)
+endif()
+
 if(WIN32)
     configure_file(
-        ${CMAKE_CURRENT_SOURCE_DIR}/cmake/export/windows/wtf.def.in
+        ${WTF_WINDOWS_EXPORTS}
         ${CMAKE_CURRENT_BINARY_DIR}/wtf.def
         @ONLY
     )
@@ -391,7 +373,17 @@ set(WTF_PUBLIC_HEADERS
     include/wtf.hpp
 )
 
+if(WTF_EXPERIMENTAL_ICE)
+    wtf_add_private_juice()
+    list(APPEND WTF_PUBLIC_HEADERS include/wtf_ice.h)
+    list(APPEND WTF_SOURCES src/ice.c src/interface.c)
+endif()
+
 add_library(wtf ${WTF_SOURCES})
+if(WTF_EXPERIMENTAL_ICE)
+    target_include_directories(wtf PRIVATE ${WTF_JUICE_INCLUDE_DIR})
+    target_sources(wtf PRIVATE $<TARGET_OBJECTS:wtf_private_juice>)
+endif()
 
 set_target_properties(wtf PROPERTIES
     VERSION ${PROJECT_VERSION}
@@ -459,11 +451,11 @@ if(BUILD_SHARED_LIBS)
         )
     elseif(APPLE)
         set_target_properties(wtf PROPERTIES
-            LINK_FLAGS "-Wl,-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/cmake/export/darwin/exports.txt -Wl,-dead_strip -Wl,-x"
+            LINK_FLAGS "-Wl,-exported_symbols_list,${WTF_DARWIN_EXPORTS} -Wl,-dead_strip -Wl,-x"
         )
     elseif(UNIX)
         set_target_properties(wtf PROPERTIES
-            LINK_FLAGS "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/export/linux/exports.txt -Wl,--gc-sections -Wl,--strip-all"
+            LINK_FLAGS "-Wl,--version-script=${WTF_LINUX_EXPORTS} -Wl,--gc-sections -Wl,--strip-all"
         )
     endif()
 endif()

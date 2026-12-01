@@ -62,6 +62,9 @@ add_executable(wtf_regression_tests
 )
 target_include_directories(wtf_regression_tests PRIVATE $<TARGET_PROPERTY:wtf,INCLUDE_DIRECTORIES>)
 target_compile_definitions(wtf_regression_tests PRIVATE WTF_EXPORTS)
+if(WTF_EXPERIMENTAL_ICE)
+    target_sources(wtf_regression_tests PRIVATE $<TARGET_OBJECTS:wtf_private_juice>)
+endif()
 if(WTF_QUIC_BACKEND STREQUAL "network")
     target_compile_options(wtf_regression_tests PRIVATE $<$<COMPILE_LANGUAGE:C>:-fblocks>)
     set_source_files_properties("${PROJECT_SOURCE_DIR}/src/quic/network_credentials.c"
@@ -272,4 +275,27 @@ elseif(WTF_ENABLE_COVERAGE)
         COMMAND ${CMAKE_COMMAND} -E false
         COMMENT "Coverage reports require gcovr"
     )
+endif()
+
+if(WTF_EXPERIMENTAL_ICE AND UNIX)
+    add_executable(wtf_ice_conformance ice/conformance.cc)
+    target_compile_features(wtf_ice_conformance PRIVATE cxx_std_20)
+    target_compile_definitions(wtf_ice_conformance PRIVATE
+        WTF_TEST_CERT_DIR="${PROJECT_SOURCE_DIR}/certs"
+        $<$<BOOL:${WTF_ENABLE_LOGGING}>:WTF_ENABLE_LOGGING>)
+    target_link_libraries(wtf_ice_conformance PRIVATE wtf GTest::gtest_main)
+    gtest_discover_tests(wtf_ice_conformance TEST_FILTER IceConformance.*
+        PROPERTIES LABELS ice TIMEOUT 45)
+    gtest_discover_tests(wtf_ice_conformance TEST_FILTER IceApiSpec.*
+        PROPERTIES LABELS ice-spec TIMEOUT 45)
+
+    add_executable(wtf_ice_wire_spec spec/test_ice.cc)
+    target_compile_features(wtf_ice_wire_spec PRIVATE cxx_std_20)
+    target_link_libraries(wtf_ice_wire_spec PRIVATE wtf GTest::gtest_main ${PLATFORM_LIBS})
+    gtest_discover_tests(wtf_ice_wire_spec PROPERTIES LABELS ice-spec TIMEOUT 50)
+
+    add_custom_target(test_ice_spec
+        COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure -L "^ice-spec$"
+        DEPENDS wtf_ice_conformance wtf_ice_wire_spec)
+    add_dependencies(test_all wtf_ice_conformance wtf_ice_wire_spec)
 endif()

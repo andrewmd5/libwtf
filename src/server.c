@@ -12,6 +12,9 @@
 #ifdef WTF_QUIC_BACKEND_NETWORK
     #include "quic/network.h"
 #endif
+#ifdef WTF_EXPERIMENTAL_ICE
+    #include "ice.h"
+#endif
 
 static void wtf_quic_addr_set_family(QUIC_ADDR* address, QUIC_ADDRESS_FAMILY family)
 {
@@ -40,11 +43,9 @@ static void wtf_quic_addr_set_port(QUIC_ADDR* address, uint16_t port)
 #endif
 }
 
-static QUIC_STATUS QUIC_API wtf_listener_callback(HQUIC Listener WTF_MAYBE_UNUSED, void* Context,
-                                                  QUIC_LISTENER_EVENT* Event)
+static QUIC_STATUS wtf_listener_dispatch(wtf_server* server, void* ice_binding WTF_MAYBE_UNUSED,
+                                         QUIC_LISTENER_EVENT* Event)
 {
-    wtf_server* server = (wtf_server*)Context;
-
     if (!server || !server->context) {
         return QUIC_STATUS_INTERNAL_ERROR;
     }
@@ -61,6 +62,19 @@ static QUIC_STATUS QUIC_API wtf_listener_callback(HQUIC Listener WTF_MAYBE_UNUSE
                     WTF_H3_INTERNAL_ERROR);
                 return QUIC_STATUS_SUCCESS;
             }
+
+#ifdef WTF_EXPERIMENTAL_ICE
+            if (ice_binding) {
+                QUIC_STATUS admission = wtf_ice_admit(ice_binding, conn,
+                    Event->NEW_CONNECTION.Info->LocalAddress, Event->NEW_CONNECTION.Info->RemoteAddress);
+                if (QUIC_FAILED(admission)) {
+                    WTF_LOG_DEBUG(server->context, "ice", "ICE listener admission failed (0x%x)",
+                                  admission);
+                    wtf_connection_destroy(conn);
+                    return QUIC_STATUS_CONNECTION_REFUSED;
+                }
+            }
+#endif
 
             mtx_lock(&server->connections_mutex);
             connection_map_itr itr = connection_map_insert(&server->connections, conn->id, conn);
@@ -102,6 +116,41 @@ static QUIC_STATUS QUIC_API wtf_listener_callback(HQUIC Listener WTF_MAYBE_UNUSE
             return QUIC_STATUS_SUCCESS;
     }
 }
+
+static QUIC_STATUS QUIC_API wtf_listener_callback(HQUIC Listener WTF_MAYBE_UNUSED, void* Context,
+                                                  QUIC_LISTENER_EVENT* Event)
+{
+    return wtf_listener_dispatch(Context, NULL, Event);
+}
+
+#ifdef WTF_EXPERIMENTAL_ICE
+static QUIC_STATUS QUIC_API wtf_ice_listener_callback(HQUIC Listener WTF_MAYBE_UNUSED, void* Context,
+                                                      QUIC_LISTENER_EVENT* Event)
+{
+    return wtf_listener_dispatch(wtf_ice_binding_server(Context), Context, Event);
+}
+
+QUIC_STATUS wtf_ice_listener_start(wtf_server* server, wtf_ice_binding* binding,
+    QUIC_WTF_ICE_BINDING socket, const QUIC_ADDR* local, HQUIC* listener)
+{
+    const QUIC_API_TABLE* api = server->context->quic_api;
+    QUIC_STATUS status = api->ListenerOpen(server->context->registration,
+                                            wtf_ice_listener_callback, binding, listener);
+    if (QUIC_FAILED(status)) {
+        return status;
+    }
+    status = api->SetParam(*listener, QUIC_PARAM_LISTENER_WTF_ICE_BINDING, sizeof(socket), &socket);
+    if (QUIC_SUCCEEDED(status)) {
+        QUIC_BUFFER alpn = { sizeof(WTF_ALPN) - 1, (uint8_t*)WTF_ALPN };
+        status = api->ListenerStart(*listener, &alpn, 1, local);
+    }
+    if (QUIC_FAILED(status)) {
+        api->ListenerClose(*listener);
+        *listener = NULL;
+    }
+    return status;
+}
+#endif
 
 static void wtf_cleanup_server_cred_config(wtf_server* srv)
 {
@@ -290,6 +339,12 @@ wtf_result_t wtf_server_stop(wtf_server_t* server)
     }
 
     srv->state = WTF_SERVER_STOPPING;
+
+#ifdef WTF_EXPERIMENTAL_ICE
+    mtx_unlock(&srv->mutex);
+    wtf_ice_server_stop(srv);
+    mtx_lock(&srv->mutex);
+#endif
 
     WTF_LOG_INFO(srv->context, "server", "Stopping WebTransport server");
 
