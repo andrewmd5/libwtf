@@ -10,6 +10,9 @@
 #ifdef WTF_QUIC_BACKEND_NETWORK
     #include "quic/network.h"
 #endif
+#ifdef WTF_EXPERIMENTAL_ICE
+    #include "ice.h"
+#endif
 
 static bool wtf_client_valid_draft(wtf_webtransport_draft_t draft)
 {
@@ -432,9 +435,14 @@ static wtf_result_t wtf_client_start_connection(wtf_client* cli)
     cli->connection = conn;
     wtf_connection_add_ref(conn);
 
-    status = ctx->quic_api->ConnectionStart(cli->quic_connection, cli->configuration,
-                                            QUIC_ADDRESS_FAMILY_UNSPEC, cli->host,
-                                            cli->port);
+    uint16_t dial_port = cli->port;
+#ifdef WTF_EXPERIMENTAL_ICE
+    status = wtf_ice_client_path(cli, conn, &dial_port);
+#endif
+    if (QUIC_SUCCEEDED(status)) {
+        status = ctx->quic_api->ConnectionStart(cli->quic_connection, cli->configuration,
+                                                QUIC_ADDRESS_FAMILY_UNSPEC, cli->host, dial_port);
+    }
     if (QUIC_FAILED(status)) {
         wtf_connection_close_transport(conn, false);
         cli->quic_connection = NULL;
@@ -783,5 +791,8 @@ void wtf_client_destroy(wtf_client_t* client)
 
     cnd_destroy(&cli->connected);
     mtx_destroy(&cli->mutex);
+#ifdef WTF_EXPERIMENTAL_ICE
+    wtf_ice_unref(cli->ice);
+#endif
     free(cli);
 }

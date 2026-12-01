@@ -1,0 +1,1315 @@
+diff --git a/include/juice/juice.h b/include/juice/juice.h
+--- a/include/juice/juice.h
++++ b/include/juice/juice.h
+@@ -97,8 +97,62 @@
+ } juice_ice_tcp_mode_t;
+ 
+ struct sockaddr;
+-typedef int (*juice_external_send_t)(const struct sockaddr *, size_t, const char *, size_t, void *);
++typedef int (*juice_external_send_t)(const struct sockaddr *, size_t, const struct sockaddr *,
++                                     size_t, const char *, size_t, void *);
+ typedef int (*juice_external_address_t)(size_t, struct sockaddr *, size_t *, void *);
++
++typedef struct juice_external_endpoint {
++	int family;
++	uint8_t address[16];
++	uint16_t port;
++	uint32_t scope_id;
++} juice_external_endpoint_t;
++
++typedef enum juice_external_candidate_type {
++	JUICE_EXTERNAL_CANDIDATE_UNKNOWN,
++	JUICE_EXTERNAL_CANDIDATE_HOST,
++	JUICE_EXTERNAL_CANDIDATE_SRFLX,
++	JUICE_EXTERNAL_CANDIDATE_PRFLX
++} juice_external_candidate_type_t;
++
++typedef struct juice_external_candidate {
++	juice_external_candidate_type_t type;
++	uint32_t priority;
++	char foundation[33];
++	juice_external_endpoint_t endpoint;
++	juice_external_endpoint_t related;
++} juice_external_candidate_t;
++
++typedef struct juice_external_pair {
++	juice_external_candidate_t local;
++	juice_external_candidate_t remote;
++	juice_external_endpoint_t base;
++	uint64_t priority;
++} juice_external_pair_t;
++
++typedef struct juice_external_stats {
++	uint64_t checks_sent;
++	uint64_t check_responses_received;
++	uint64_t consent_requests_sent;
++	uint64_t consent_responses_received;
++	uint64_t last_rtt_ms;
++	uint64_t consent_age_ms;
++} juice_external_stats_t;
++
++typedef enum juice_external_gathering_issue {
++	JUICE_EXTERNAL_STUN_NO_BASE,
++	JUICE_EXTERNAL_STUN_SEND_FAILED,
++	JUICE_EXTERNAL_STUN_TIMEOUT,
++	JUICE_EXTERNAL_STUN_REJECTED,
++	JUICE_EXTERNAL_CANDIDATE_LIMIT
++} juice_external_gathering_issue_t;
++
++typedef void (*juice_external_candidate_cb_t)(const char *, const juice_external_candidate_t *,
++                                               void *);
++typedef void (*juice_external_gathering_issue_cb_t)(juice_external_gathering_issue_t,
++                                                    const juice_external_endpoint_t *,
++                                                    const juice_external_endpoint_t *, uint16_t,
++                                                    void *);
+ 
+ typedef struct juice_config {
+ 	juice_concurrency_mode_t concurrency_mode;
+@@ -122,6 +176,10 @@
+ 	void *user_ptr;
+ 	juice_external_send_t external_send;
+ 	juice_external_address_t external_address;
++	juice_external_candidate_cb_t external_candidate;
++	juice_external_gathering_issue_cb_t external_gathering_issue;
++	uint16_t external_pair_limit;
++	size_t external_base_count;
+ 
+ } juice_config_t;
+ 
+@@ -132,11 +190,14 @@
+                                                   const char *password);
+ typedef struct juice_external_packet juice_external_packet_t;
+ typedef void (*juice_external_dispatch_t)(juice_external_packet_t *packet, void *user_ptr);
+-JUICE_EXPORT int juice_external_decode(const struct sockaddr *src, size_t src_len, char *data,
++JUICE_EXPORT int juice_external_decode(const struct sockaddr *src, size_t src_len,
++                                       const struct sockaddr *dst, size_t dst_len, char *data,
+                                        size_t size, juice_external_dispatch_t dispatch, void *user_ptr);
+ JUICE_EXPORT int juice_external_receive(juice_agent_t *agent, juice_external_packet_t *packet);
+-JUICE_EXPORT int juice_external_selected_remote(juice_agent_t *agent, struct sockaddr *addr,
+-                                                 size_t *addr_len);
++JUICE_EXPORT int juice_external_parse_candidate(const char *sdp, juice_external_candidate_t *info);
++JUICE_EXPORT int juice_external_selected_pair(const juice_agent_t *agent, juice_external_pair_t *pair);
++JUICE_EXPORT int juice_external_is_controlling(const juice_agent_t *agent);
++JUICE_EXPORT void juice_external_get_stats(const juice_agent_t *agent, juice_external_stats_t *stats);
+ typedef struct juice_external_stun_targets juice_external_stun_targets_t;
+ JUICE_EXPORT int juice_external_resolve_stun(const char *host, uint16_t port,
+                                                juice_external_stun_targets_t **targets);
+diff --git a/src/agent.c b/src/agent.c
+--- a/src/agent.c
++++ b/src/agent.c
+@@ -109,10 +109,39 @@
+ 	agent->config.cb_recv = config->cb_recv;
+ 	agent->config.external_send = config->external_send;
+ 	agent->config.external_address = config->external_address;
++	agent->config.external_candidate = config->external_candidate;
++	agent->config.external_gathering_issue = config->external_gathering_issue;
+ 	agent->config.user_ptr = config->user_ptr;
+ 	if (alloc_failed) {
+ 		JLOG_FATAL("Memory allocation for configuration copy failed");
+ 		goto error;
++	}
++	agent->candidate_pairs_capacity = MAX_CANDIDATE_PAIRS_COUNT;
++	agent->entries_capacity = MAX_STUN_ENTRIES_COUNT;
++	agent->external_stats.last_rtt_ms = UINT64_MAX;
++	if (config->concurrency_mode == JUICE_CONCURRENCY_MODE_EXTERNAL) {
++		int bases = MAX_HOST_CANDIDATES_COUNT;
++		if (config->external_base_count < (size_t)bases) {
++			bases = (int)config->external_base_count;
++		}
++		int limit = 100;
++		if (config->external_pair_limit) {
++			limit = config->external_pair_limit;
++		}
++		if (limit > bases * ICE_MAX_CANDIDATES_COUNT) {
++			limit = bases * ICE_MAX_CANDIDATES_COUNT;
++		}
++		agent->candidate_pairs_capacity = limit;
++		agent->entries_capacity = limit + bases * MAX_STUN_SERVER_RECORDS_COUNT;
++	}
++	if (agent->entries_capacity) {
++		agent->entries = calloc(agent->entries_capacity, sizeof(*agent->entries));
++		agent->candidate_pairs = calloc(agent->candidate_pairs_capacity, sizeof(*agent->candidate_pairs));
++		agent->ordered_pairs = calloc(agent->candidate_pairs_capacity, sizeof(*agent->ordered_pairs));
++		if (!agent->entries || !agent->candidate_pairs || !agent->ordered_pairs) {
++			JLOG_ERROR("Could not allocate the ICE checklist");
++			goto error;
++		}
+ 	}
+ 
+ 	if (config->turn_servers_count <= 0) {
+@@ -190,6 +219,9 @@
+ 	}
+ 	free(agent->config.turn_servers);
+ 	free((void *)agent->config.bind_address);
++	free(agent->ordered_pairs);
++	free(agent->candidate_pairs);
++	free(agent->entries);
+ 	free(agent);
+ 
+ #ifdef _WIN32
+@@ -216,6 +248,31 @@
+ 	thread_set_name_self("juice resolver");
+ 	agent_resolve_servers((juice_agent_t *)arg);
+ 	return (thread_return_t)0;
++}
++
++static void agent_gathering_issue(juice_agent_t *agent, juice_external_gathering_issue_t issue,
++                                  const agent_stun_entry_t *entry, uint16_t error_code) {
++	if (!agent->config.external_gathering_issue) {
++		return;
++	}
++	juice_external_endpoint_t local = {0}, remote = {0};
++	if (entry) {
++		ice_export_endpoint(entry->base, &local);
++		ice_export_endpoint(&entry->record, &remote);
++	}
++	agent->config.external_gathering_issue(issue, &local, &remote, error_code,
++	                                          agent->config.user_ptr);
++}
++
++static void agent_emit_candidate(juice_agent_t *agent, const ice_candidate_t *candidate,
++                                 const char *sdp) {
++	if (agent->config.external_candidate) {
++		juice_external_candidate_t info;
++		ice_export_candidate(candidate, &info);
++		agent->config.external_candidate(sdp, &info, agent->config.user_ptr);
++	} else if (agent->config.cb_candidate) {
++		agent->config.cb_candidate(agent, sdp, agent->config.user_ptr);
++	}
+ }
+ 
+ int agent_gather_candidates(juice_agent_t *agent) {
+@@ -265,7 +322,13 @@
+ 		}
+ 		if (agent->local.candidates_count >= MAX_HOST_CANDIDATES_COUNT) {
+ 			JLOG_WARN("Local description already has the maximum number of host candidates");
++			agent_gathering_issue(agent, JUICE_EXTERNAL_CANDIDATE_LIMIT, NULL, 0);
+ 			break;
++		}
++		if (agent->config.concurrency_mode == JUICE_CONCURRENCY_MODE_EXTERNAL) {
++			// The embedding orders bases by interface policy and dual-stack preference.
++			uint32_t preference = UINT16_MAX - (uint32_t)agent->local.candidates_count * 4;
++			candidate.priority = (ICE_CANDIDATE_PREF_HOST << 24) | (preference << 8) | 255;
+ 		}
+ 		if (ice_add_candidate(&candidate, &agent->local)) {
+ 			JLOG_ERROR("Failed to add candidate to local description");
+@@ -317,8 +380,7 @@
+ 
+ 		JLOG_DEBUG("Gathered host candidate: %s", buffer);
+ 
+-		if (agent->config.cb_candidate)
+-			agent->config.cb_candidate(agent, buffer, agent->config.user_ptr);
++		agent_emit_candidate(agent, candidate, buffer);
+ 	}
+ 
+ 	agent_change_state(agent, JUICE_STATE_CONNECTING);
+@@ -357,6 +419,18 @@
+ 	char service[8];
+ 	snprintf(service, sizeof(service), "%hu", port);
+ 	return addr_resolve(host, service, SOCK_DGRAM, records, MAX_STUN_SERVER_RECORDS_COUNT);
++}
++
++static void agent_register_stun_server(juice_agent_t *agent, const addr_record_t *server,
++                                       const addr_record_t *base) {
++	int delay = agent->entries_count * STUN_PACING_TIME;
++	agent_stun_entry_t *entry = agent->entries + agent->entries_count;
++	*entry = (agent_stun_entry_t){.type = AGENT_STUN_ENTRY_TYPE_SERVER,
++	                              .state = AGENT_STUN_ENTRY_STATE_PENDING,
++	                              .base = base, .record = *server};
++	juice_random(entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
++	++agent->entries_count;
++	agent_arm_transmission(agent, entry, delay);
+ }
+ 
+ int agent_resolve_servers(juice_agent_t *agent) {
+@@ -483,20 +557,31 @@
+ 			if (records_count > MAX_STUN_SERVER_RECORDS_COUNT)
+ 				records_count = MAX_STUN_SERVER_RECORDS_COUNT;
+ 
+-			for (int i = 0; i < records_count; ++i) {
+-				if (i >= MAX_SERVER_ENTRIES_COUNT)
+-					break;
+-				JLOG_VERBOSE("Registering STUN entry %d for server request", agent->entries_count);
+-				agent_stun_entry_t *entry = agent->entries + agent->entries_count;
+-				entry->type = AGENT_STUN_ENTRY_TYPE_SERVER;
+-				entry->state = AGENT_STUN_ENTRY_STATE_PENDING;
+-				entry->pair = NULL;
+-				entry->record = records[i];
+-				juice_random(entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
+-				entry->transaction_id_expired = false;
+-				++agent->entries_count;
+-
+-				agent_arm_transmission(agent, entry, STUN_PACING_TIME * i);
++			if (mode != JUICE_CONCURRENCY_MODE_EXTERNAL) {
++				for (int i = 0; i < records_count; ++i) {
++					agent_register_stun_server(agent, &records[i], NULL);
++				}
++			} else {
++				unsigned matched = 0;
++				// Preserve the interleaved base order even if DNS returns IPv6 first.
++				for (int j = 0; j < agent->local.candidates_count; ++j) {
++					const ice_candidate_t *host = agent->local.candidates + j;
++					if (host->type != ICE_CANDIDATE_TYPE_HOST) {
++						continue;
++					}
++					for (int i = 0; i < records_count; ++i) {
++						if (host->resolved.addr.ss_family == records[i].addr.ss_family) {
++							agent_register_stun_server(agent, &records[i], &host->resolved);
++							matched |= 1u << i;
++						}
++					}
++				}
++				for (int i = 0; i < records_count; ++i) {
++					if (!(matched & (1u << i))) {
++						agent_stun_entry_t entry = {.record = records[i]};
++						agent_gathering_issue(agent, JUICE_EXTERNAL_STUN_NO_BASE, &entry, 0);
++					}
++				}
+ 			}
+ 		} else {
+ 			JLOG_ERROR("STUN server address resolution failed");
+@@ -629,6 +714,25 @@
+ 		conn_unlock(agent);
+ 		return JUICE_ERR_INVALID;
+ 	}
++	if (direct_udp) {
++		ice_candidate_t *existing = ice_find_candidate_from_addr(
++		    &agent->remote, &candidate.resolved, ICE_CANDIDATE_TYPE_UNKNOWN);
++		if (existing) {
++			if (existing->type == ICE_CANDIDATE_TYPE_PEER_REFLEXIVE ||
++			    candidate.priority > existing->priority) {
++				*existing = candidate;
++				for (int i = 0; i < agent->candidate_pairs_count; ++i) {
++					ice_candidate_pair_t *pair = agent->candidate_pairs + i;
++					if (pair->remote == existing) {
++						ice_update_candidate_pair(pair, agent->mode == AGENT_MODE_CONTROLLING);
++					}
++				}
++				agent_update_ordered_pairs(agent);
++			}
++			conn_unlock(agent);
++			return JUICE_ERR_SUCCESS;
++		}
++	}
+ 	if (ice_add_candidate(&candidate, &agent->remote)) {
+ 		JLOG_ERROR("Failed to add candidate to remote description");
+ 		conn_unlock(agent);
+@@ -844,7 +948,7 @@
+ 			JLOG_ERROR("STUN message reading failed");
+ 			return -1;
+ 		}
+-		return agent_dispatch_stun(agent, buf, len, &msg, src, relayed);
++		return agent_dispatch_stun(agent, buf, len, &msg, src, relayed, NULL);
+ 	}
+ 
+ 	if (JLOG_DEBUG_ENABLED) {
+@@ -887,17 +991,16 @@
+ 
+ void agent_register_entry_for_candidate_pair(juice_agent_t *agent, ice_candidate_pair_t *pair,
+                                              agent_stun_entry_t *relay_entry) {
+-	JLOG_VERBOSE("Registering STUN entry %d for candidate pair checking", agent->entries_count);
+-	agent_stun_entry_t *entry = agent->entries + agent->entries_count;
+-	entry->type = AGENT_STUN_ENTRY_TYPE_CHECK;
+-	entry->state = AGENT_STUN_ENTRY_STATE_IDLE;
+-	entry->mode = AGENT_MODE_UNKNOWN;
+-	entry->pair = pair;
+-	entry->record = pair->remote->resolved;
+-	entry->relay_entry = relay_entry;
++	JLOG_VERBOSE("Registering STUN entry %d for candidate pair checking", pair->entry_index);
++	agent_stun_entry_t *entry = agent->entries + pair->entry_index;
++	*entry = (agent_stun_entry_t){.type = AGENT_STUN_ENTRY_TYPE_CHECK,
++	                              .state = AGENT_STUN_ENTRY_STATE_IDLE,
++	                              .pair = pair, .record = pair->remote->resolved,
++	                              .relay_entry = relay_entry};
++	if (agent->config.concurrency_mode == JUICE_CONCURRENCY_MODE_EXTERNAL) {
++		entry->base = &pair->local->resolved;
++	}
+ 	juice_random(entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
+-	entry->transaction_id_expired = false;
+-	++agent->entries_count;
+ 
+ 	if (pair->remote->type == ICE_CANDIDATE_TYPE_HOST)
+ 		agent_translate_host_candidate_entry(agent, entry);
+@@ -933,6 +1036,29 @@
+ 	return -1;
+ }
+ 
++static bool agent_new_direct_check(const agent_stun_entry_t *entry) {
++	return entry->base && entry->type == AGENT_STUN_ENTRY_TYPE_CHECK &&
++	       entry->state == AGENT_STUN_ENTRY_STATE_PENDING &&
++	       entry->retransmissions == MAX_STUN_CHECK_RETRANSMISSION_COUNT;
++}
++
++static agent_stun_entry_t *agent_next_direct_check(juice_agent_t *agent, timestamp_t now) {
++	agent_stun_entry_t *next = NULL;
++	if (agent->config.concurrency_mode != JUICE_CONCURRENCY_MODE_EXTERNAL ||
++	    now < agent->external_next_check) {
++		return NULL;
++	}
++	for (int i = 0; i < agent->candidate_pairs_count; ++i) {
++		agent_stun_entry_t *entry = agent->entries + agent->ordered_pairs[i]->entry_index;
++		if (agent_new_direct_check(entry) && entry->next_transmission <= now &&
++		    (!next || (entry->triggered_order &&
++		               (!next->triggered_order || entry->triggered_order < next->triggered_order)))) {
++			next = entry;
++		}
++	}
++	return next;
++}
++
+ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
+ 	JLOG_VERBOSE("Bookkeeping...");
+ 
+@@ -941,6 +1067,7 @@
+ 
+ 	if (agent->state == JUICE_STATE_DISCONNECTED || agent->state == JUICE_STATE_GATHERING)
+ 		return 0;
++	agent_stun_entry_t *next_check = agent_next_direct_check(agent, now);
+ 
+ 	for (int i = 0; i < agent->entries_count; ++i) {
+ 		agent_stun_entry_t *entry = agent->entries + i;
+@@ -948,6 +1075,13 @@
+ 		if (entry->state == AGENT_STUN_ENTRY_STATE_PENDING) { // STUN transmission or retransmission
+ 			if (entry->next_transmission > now)
+ 				continue;
++			if (agent_new_direct_check(entry)) {
++				if (entry != next_check) {
++					continue;
++				}
++				agent->external_next_check = now + STUN_PACING_TIME;
++				entry->triggered_order = 0;
++			}
+ 
+ 			if (entry_is_tcp(entry)) {
+ 			    if (entry->tcp_state == TCP_STATE_DISCONNECTED)
+@@ -1006,6 +1140,7 @@
+ 
+ 			// Failure sending or end of retransmissions
+ 			JLOG_DEBUG("STUN entry %d: Failed", i);
++			entry->external_request = AGENT_EXTERNAL_REQUEST_NONE;
+ 			entry->state = AGENT_STUN_ENTRY_STATE_FAILED;
+ 			entry->next_transmission = 0;
+ 
+@@ -1017,6 +1152,11 @@
+ 
+ 			case AGENT_STUN_ENTRY_TYPE_SERVER:
+ 				JLOG_INFO("STUN server binding failed");
++				if (entry->retransmissions < 0) {
++					agent_gathering_issue(agent, JUICE_EXTERNAL_STUN_TIMEOUT, entry, 0);
++				} else {
++					agent_gathering_issue(agent, JUICE_EXTERNAL_STUN_SEND_FAILED, entry, 0);
++				}
+ 				agent_update_gathering_done(agent);
+ 				break;
+ 
+@@ -1266,8 +1406,13 @@
+ 
+ 	for (int i = 0; i < agent->entries_count; ++i) {
+ 		agent_stun_entry_t *entry = agent->entries + i;
+-		if (entry->next_transmission && *next_timestamp > entry->next_transmission)
+-			*next_timestamp = entry->next_transmission;
++		timestamp_t transmission = entry->next_transmission;
++		if (agent_new_direct_check(entry) && transmission < agent->external_next_check) {
++			transmission = agent->external_next_check;
++		}
++		if (transmission && *next_timestamp > transmission) {
++			*next_timestamp = transmission;
++		}
+ 
+ #if defined(JUICE_DISABLE_CONSENT_FRESHNESS) && JUICE_DISABLE_CONSENT_FRESHNESS
+ 		// No expiration
+@@ -1379,8 +1524,40 @@
+ 	return 0;
+ }
+ 
++static agent_stun_entry_t *agent_find_direct_entry(juice_agent_t *agent, const addr_record_t *src,
++                                                   const addr_record_t *local) {
++	for (int i = 0; i < agent->candidate_pairs_count; ++i) {
++		ice_candidate_pair_t *pair = agent->ordered_pairs[i];
++		agent_stun_entry_t *entry = agent->entries + pair->entry_index;
++		if (addr_record_is_equal(entry->base, local, true) &&
++		    addr_record_is_equal(&entry->record, src, true)) {
++			return entry;
++		}
++	}
++	return NULL;
++}
++
++static ice_candidate_t *agent_find_local_for_base(juice_agent_t *agent, const addr_record_t *record,
++                                                  const addr_record_t *base) {
++	for (int i = 0; i < agent->local.candidates_count; ++i) {
++		ice_candidate_t *candidate = agent->local.candidates + i;
++		if (!addr_record_is_equal(&candidate->resolved, record, true)) {
++			continue;
++		}
++		const addr_record_t *candidate_base = &candidate->resolved;
++		if (candidate->related.len) {
++			candidate_base = &candidate->related;
++		}
++		if (addr_record_is_equal(candidate_base, base, true)) {
++			return candidate;
++		}
++	}
++	return NULL;
++}
++
+ int agent_dispatch_stun(juice_agent_t *agent, void *buf, size_t size, stun_message_t *msg,
+-                        const addr_record_t *src, const addr_record_t *relayed) {
++                        const addr_record_t *src, const addr_record_t *relayed,
++                        const addr_record_t *local) {
+ 	if (msg->msg_method == STUN_METHOD_BINDING && msg->has_integrity) {
+ 		JLOG_VERBOSE("STUN message is from the remote peer");
+ 		// Verify the message now
+@@ -1388,7 +1565,9 @@
+ 			JLOG_WARN("STUN message verification failed");
+ 			return -1;
+ 		}
+-		if (agent_add_remote_reflexive_candidate(agent, ICE_CANDIDATE_TYPE_PEER_REFLEXIVE,
++		if ((!local || (msg->msg_class == STUN_CLASS_REQUEST && msg->priority &&
++		                msg->priority <= INT32_MAX)) &&
++		    agent_add_remote_reflexive_candidate(agent, ICE_CANDIDATE_TYPE_PEER_REFLEXIVE,
+ 		                                         msg->priority, src)) {
+ 			JLOG_WARN("Failed to add remote peer reflexive candidate from STUN message");
+ 		}
+@@ -1404,7 +1583,11 @@
+ 		}
+ 	} else {
+ 		JLOG_VERBOSE("STUN message is a request or indication, looking for remote address");
+-		entry = agent_find_entry_from_record(agent, src, relayed);
++		if (local) {
++			entry = agent_find_direct_entry(agent, src, local);
++		} else {
++			entry = agent_find_entry_from_record(agent, src, relayed);
++		}
+ 		if (entry) {
+ 			JLOG_VERBOSE("Found STUN entry matching remote address");
+ 		} else {
+@@ -1419,9 +1602,33 @@
+ 	case STUN_METHOD_BINDING:
+ 		// Message was verified earlier, no need to re-verify
+ 		if (entry->type == AGENT_STUN_ENTRY_TYPE_CHECK && !msg->has_integrity &&
+-		    (msg->msg_class == STUN_CLASS_REQUEST || msg->msg_class == STUN_CLASS_RESP_SUCCESS)) {
++		    (msg->msg_class == STUN_CLASS_REQUEST || msg->msg_class == STUN_CLASS_RESP_SUCCESS ||
++		     (local && msg->msg_class == STUN_CLASS_RESP_ERROR))) {
+ 			JLOG_WARN("Missing integrity in STUN Binding message from remote peer, ignoring");
+ 			return -1;
++		}
++		if (local && STUN_IS_RESPONSE(msg->msg_class)) {
++			if (entry->pair && entry->external_request == AGENT_EXTERNAL_REQUEST_NONE) {
++				return -1;
++			}
++			if (entry->external_request == AGENT_EXTERNAL_REQUEST_CONSENT &&
++			    entry->pair->consent_expiry <= current_timestamp()) {
++				return -1; // RFC 7675 §5.1. An expired pair cannot recover consent from this reply.
++			}
++			// RFC 8445 §7.2.5.2.1. Match both UDP endpoints, even on shared sockets.
++			if (!addr_record_is_equal(src, &entry->record, true) ||
++			    !addr_record_is_equal(local, entry->base, true)) {
++				if (entry->external_request == AGENT_EXTERNAL_REQUEST_CHECK) {
++					entry->state = AGENT_STUN_ENTRY_STATE_FAILED;
++					entry->pair->state = ICE_CANDIDATE_PAIR_STATE_FAILED;
++					entry->next_transmission = 0;
++					entry->external_request = AGENT_EXTERNAL_REQUEST_NONE;
++				}
++				return -1;
++			}
++			if (msg->msg_class == STUN_CLASS_RESP_SUCCESS && !msg->mapped.len) {
++				return -1;
++			}
+ 		}
+ 		return agent_process_stun_binding(agent, msg, entry, src, relayed);
+ 
+@@ -1549,6 +1756,13 @@
+ 			JLOG_DEBUG("Triggered pair check");
+ 			pair->state = ICE_CANDIDATE_PAIR_STATE_PENDING;
+ 			entry->state = AGENT_STUN_ENTRY_STATE_PENDING;
++			if (entry->base && !entry->triggered_order) {
++				entry->triggered_order = ++agent->external_trigger_sequence;
++			}
++			if (entry->base) {
++				entry->external_request = AGENT_EXTERNAL_REQUEST_NONE;
++				entry->transaction_id_expired = true;
++			}
+ 			agent_arm_transmission(agent, entry, STUN_PACING_TIME);
+ 		}
+ 		break;
+@@ -1559,6 +1773,8 @@
+ 
+ 		if (entry->type == AGENT_STUN_ENTRY_TYPE_SERVER)
+ 			JLOG_INFO("STUN server binding successful");
++		agent_external_request_t request = entry->external_request;
++		entry->external_request = AGENT_EXTERNAL_REQUEST_NONE;
+ 
+ 		if (entry->state != AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE) {
+ 			entry->state = AGENT_STUN_ENTRY_STATE_SUCCEEDED;
+@@ -1583,7 +1799,13 @@
+ 			ice_candidate_type_t type = (entry->type == AGENT_STUN_ENTRY_TYPE_CHECK)
+ 			                                ? ICE_CANDIDATE_TYPE_PEER_REFLEXIVE
+ 			                                : ICE_CANDIDATE_TYPE_SERVER_REFLEXIVE;
+-			if (agent_add_local_reflexive_candidate(agent, type, &msg->mapped)) {
++			uint32_t priority = 0;
++			if (entry->pair && entry->base) {
++				priority = (ICE_CANDIDATE_PREF_PEER_REFLEXIVE << 24) |
++				           (entry->pair->local->priority & UINT32_C(0xffffff));
++			}
++			if (agent_add_local_reflexive_candidate(agent, type, &msg->mapped, entry->base,
++			                                       priority)) {
+ 				JLOG_WARN("Failed to add local peer reflexive candidate from STUN mapped address");
+ 			}
+ 		}
+@@ -1616,9 +1838,28 @@
+ 			if (!pair->local && msg->mapped.len)
+ 				pair->local = ice_find_candidate_from_addr(&agent->local, &msg->mapped,
+ 				                                           ICE_CANDIDATE_TYPE_UNKNOWN);
++			if (entry->base && !pair->nominated) {
++				ice_candidate_t *observed = agent_find_local_for_base(agent, &msg->mapped, entry->base);
++				if (observed && observed != pair->valid_local) {
++					pair->valid_local = observed;
++					ice_update_candidate_pair(pair, agent->mode == AGENT_MODE_CONTROLLING);
++					agent_update_ordered_pairs(agent);
++				}
++			}
+ 
+ 			// Update consent timestamp
+-			pair->consent_expiry = current_timestamp() + CONSENT_TIMEOUT;
++			timestamp_t now = current_timestamp();
++			pair->consent_expiry = now + CONSENT_TIMEOUT;
++			if (request != AGENT_EXTERNAL_REQUEST_NONE) {
++				if (entry->request_sent) {
++					agent->external_stats.last_rtt_ms = (uint64_t)(now - entry->request_sent);
++				}
++				if (request == AGENT_EXTERNAL_REQUEST_CONSENT) {
++					++agent->external_stats.consent_responses_received;
++				} else {
++					++agent->external_stats.check_responses_received;
++				}
++			}
+ 
+ 			// RFC 8445 7.3.1.5. Updating the Nominated Flag:
+ 			// [...] once the check is sent and if it generates a successful response, and
+@@ -1634,6 +1875,7 @@
+ 		break;
+ 	}
+ 	case STUN_CLASS_RESP_ERROR: {
++		entry->external_request = AGENT_EXTERNAL_REQUEST_NONE;
+ 		if (msg->error_code != STUN_ERROR_INTERNAL_VALIDATION_FAILED) {
+ 			if (msg->error_code == 487)
+ 				JLOG_DEBUG("Got STUN Binding error response, code=%u",
+@@ -1683,6 +1925,7 @@
+ 			}
+ 		} else if (entry->type == AGENT_STUN_ENTRY_TYPE_SERVER) {
+ 			JLOG_INFO("STUN server binding failed (unrecoverable error)");
++			agent_gathering_issue(agent, JUICE_EXTERNAL_STUN_REJECTED, entry, msg->error_code);
+ 			entry->state = AGENT_STUN_ENTRY_STATE_FAILED;
+ 			agent_update_gathering_done(agent);
+ 		}
+@@ -1762,6 +2005,10 @@
+ 			                : 0;
+ 			msg.priority =
+ 			    ice_compute_priority(ICE_CANDIDATE_TYPE_PEER_REFLEXIVE, family, 1, index, false);
++			if (entry->base) {
++				msg.priority = (ICE_CANDIDATE_PREF_PEER_REFLEXIVE << 24) |
++				               (entry->pair->local->priority & UINT32_C(0xffffff));
++			}
+ 
+ 			// RFC 8445 8.1.1. Nominating Pairs:
+ 			// Once the controlling agent has picked a valid pair for nomination, it repeats the
+@@ -1819,7 +2066,15 @@
+ 	}
+ 
+ 	// Direct send
+-	int ret = agent_direct_send(agent, &entry->record, buffer, size, 0);
++	int ret;
++	if (entry->base) {
++		ret = agent->config.external_send((const struct sockaddr *)&entry->base->addr,
++		                                 entry->base->len,
++		                                 (const struct sockaddr *)&entry->record.addr,
++		                                 entry->record.len, buffer, size, agent->config.user_ptr);
++	} else {
++		ret = agent_direct_send(agent, &entry->record, buffer, size, 0);
++	}
+ 	if (ret < 0) {
+ 		if (ret == -SENETUNREACH)
+ 			JLOG_INFO("STUN binding failed: Network unreachable");
+@@ -1828,6 +2083,22 @@
+ 
+ 		return -1;
+ 	}
++	if (entry->base && entry->type == AGENT_STUN_ENTRY_TYPE_CHECK && msg_class == STUN_CLASS_REQUEST) {
++		if (entry->state == AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE && entry->pair->nominated) {
++			entry->request_sent = current_timestamp();
++			entry->external_request = AGENT_EXTERNAL_REQUEST_CONSENT;
++			++agent->external_stats.consent_requests_sent;
++		} else {
++			// The RTT of a retransmitted transaction is ambiguous.
++			entry->request_sent = 0;
++			if (entry->retransmissions == MAX_STUN_CHECK_RETRANSMISSION_COUNT ||
++			    entry->state == AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE) {
++				entry->request_sent = current_timestamp();
++			}
++			entry->external_request = AGENT_EXTERNAL_REQUEST_CHECK;
++			++agent->external_stats.checks_sent;
++		}
++	}
+ 	return 0;
+ }
+ 
+@@ -1886,7 +2157,7 @@
+ 			}
+ 
+ 			if (agent_add_local_reflexive_candidate(agent, ICE_CANDIDATE_TYPE_SERVER_REFLEXIVE,
+-			                                        &msg->mapped)) {
++			                                      &msg->mapped, NULL, 0)) {
+ 				JLOG_WARN("Failed to add local peer reflexive candidate from TURN mapped address");
+ 			}
+ 		}
+@@ -2343,14 +2614,16 @@
+ }
+ 
+ int agent_add_local_reflexive_candidate(juice_agent_t *agent, ice_candidate_type_t type,
+-                                        const addr_record_t *record) {
++                                        const addr_record_t *record, const addr_record_t *base,
++                                        uint32_t priority) {
+ 	if (type != ICE_CANDIDATE_TYPE_SERVER_REFLEXIVE && type != ICE_CANDIDATE_TYPE_PEER_REFLEXIVE) {
+ 		JLOG_ERROR("Invalid type for local reflexive candidate");
+ 		return -1;
+ 	}
+ 	int family = record->addr.ss_family;
+-	if (ice_find_candidate_from_addr(&agent->local, record,
+-	                                 family == AF_INET6 ? ICE_CANDIDATE_TYPE_UNKNOWN : type)) {
++	if ((base && agent_find_local_for_base(agent, record, base)) ||
++	    (!base && ice_find_candidate_from_addr(&agent->local, record,
++	                                          family == AF_INET6 ? ICE_CANDIDATE_TYPE_UNKNOWN : type))) {
+ 		JLOG_VERBOSE("A local candidate exists for the mapped address");
+ 		return 0;
+ 	}
+@@ -2359,6 +2632,26 @@
+ 	                               ICE_CANDIDATE_TRANSPORT_UDP)) {
+ 		JLOG_ERROR("Failed to create reflexive candidate");
+ 		return -1;
++	}
++	if (base) {
++		candidate.related = *base;
++		if (priority) {
++			candidate.priority = priority;
++		} else {
++			ice_candidate_t *host = ice_find_candidate_from_addr(&agent->local, base,
++			                                                     ICE_CANDIDATE_TYPE_HOST);
++			if (host) {
++				uint32_t local = (host->priority >> 8) & UINT16_MAX;
++				for (int i = 0; i < agent->local.candidates_count; ++i) {
++					ice_candidate_t *other = agent->local.candidates + i;
++					if (other->type == type && other->related.len &&
++					    addr_record_is_equal(&other->related, base, true)) {
++						--local;
++					}
++				}
++				candidate.priority = (ICE_CANDIDATE_PREF_SERVER_REFLEXIVE << 24) | (local << 8) | 255;
++			}
++		}
+ 	}
+ 	if (candidate.type == ICE_CANDIDATE_TYPE_PEER_REFLEXIVE &&
+ 	    ice_candidates_count(&agent->local, ICE_CANDIDATE_TYPE_PEER_REFLEXIVE) >=
+@@ -2369,6 +2662,9 @@
+ 	}
+ 	if (ice_add_candidate(&candidate, &agent->local)) {
+ 		JLOG_ERROR("Failed to add candidate to local description");
++		if (type == ICE_CANDIDATE_TYPE_SERVER_REFLEXIVE) {
++			agent_gathering_issue(agent, JUICE_EXTERNAL_CANDIDATE_LIMIT, NULL, 0);
++		}
+ 		return -1;
+ 	}
+ 
+@@ -2379,8 +2675,9 @@
+ 	}
+ 	JLOG_DEBUG("Gathered reflexive candidate: %s", buffer);
+ 
+-	if (type != ICE_CANDIDATE_TYPE_PEER_REFLEXIVE && agent->config.cb_candidate)
+-		agent->config.cb_candidate(agent, buffer, agent->config.user_ptr);
++	if (type != ICE_CANDIDATE_TYPE_PEER_REFLEXIVE) {
++		agent_emit_candidate(agent, &candidate, buffer);
++	}
+ 
+ 	return 0;
+ }
+@@ -2433,6 +2730,32 @@
+ 	}
+ 
+ 	return 0;
++}
++
++static ice_candidate_pair_t *agent_replacement_pair(juice_agent_t *agent, uint64_t priority) {
++	ice_candidate_pair_t *lower = NULL;
++	for (int i = agent->candidate_pairs_count - 1; i >= 0; --i) {
++		ice_candidate_pair_t *pair = agent->ordered_pairs[i];
++		if (pair->nominated) {
++			continue;
++		}
++		if (pair->state == ICE_CANDIDATE_PAIR_STATE_FAILED) {
++			return pair;
++		}
++		if (!lower && pair != agent->selected_pair && pair->priority < priority) {
++			lower = pair;
++		}
++	}
++	return lower;
++}
++
++static void agent_insert_ordered_pair(juice_agent_t *agent, ice_candidate_pair_t *pair, int count) {
++	int pos = count;
++	while (pos > 0 && agent->ordered_pairs[pos - 1]->priority < pair->priority) {
++		agent->ordered_pairs[pos] = agent->ordered_pairs[pos - 1];
++		--pos;
++	}
++	agent->ordered_pairs[pos] = pair;
+ }
+ 
+ int agent_add_candidate_pair(juice_agent_t *agent, ice_candidate_t *local, // local may be NULL
+@@ -2444,11 +2767,6 @@
+ 		return -1;
+ 	}
+ 
+-	if (agent->candidate_pairs_count >= MAX_CANDIDATE_PAIRS_COUNT) {
+-		JLOG_WARN("Session already has the maximum number of candidate pairs");
+-		return -1;
+-	}
+-
+ 	if (remote->transport != ICE_CANDIDATE_TRANSPORT_UDP) {
+ 		if (agent->ice_tcp_mode != JUICE_ICE_TCP_MODE_ACTIVE) {
+ 			JLOG_WARN("ICE-TCP is disabled, ignoring TCP candidate");
+@@ -2472,18 +2790,6 @@
+ 	}
+ 
+ 	JLOG_VERBOSE("Adding new candidate pair, priority=%" PRIu64, pair.priority);
+-
+-	// Add pair
+-	ice_candidate_pair_t *pos = agent->candidate_pairs + agent->candidate_pairs_count;
+-	*pos = pair;
+-	++agent->candidate_pairs_count;
+-
+-	agent_update_ordered_pairs(agent);
+-
+-	if (agent->entries_count == MAX_STUN_ENTRIES_COUNT) {
+-		JLOG_WARN("No free STUN entry left for candidate pair checking");
+-		return -1;
+-	}
+ 
+ 	agent_stun_entry_t *relay_entry = NULL;
+ 	if (local && local->type == ICE_CANDIDATE_TYPE_RELAYED) {
+@@ -2501,6 +2807,37 @@
+ 		}
+ 	}
+ 
++	ice_candidate_pair_t *pos;
++	int ordered_count = agent->candidate_pairs_count;
++	if (agent->candidate_pairs_count < agent->candidate_pairs_capacity &&
++	    agent->entries_count < agent->entries_capacity) {
++		pos = agent->candidate_pairs + agent->candidate_pairs_count++;
++		pair.entry_index = agent->entries_count++;
++	} else if (agent->config.concurrency_mode == JUICE_CONCURRENCY_MODE_EXTERNAL) {
++		// RFC 8838 §§10–11. Reuse a failed or lower-ranked slot when trickling fills the checklist.
++		pos = agent_replacement_pair(agent, pair.priority);
++		if (!pos) {
++			return 0;
++		}
++		if (pos == agent->selected_pair) {
++			agent->selected_pair = NULL;
++			agent->nomination_timestamp = 0;
++			atomic_store(&agent->selected_entry, NULL);
++		}
++		pair.entry_index = pos->entry_index;
++		int index = 0;
++		while (agent->ordered_pairs[index] != pos) {
++			++index;
++		}
++		--ordered_count;
++		memmove(agent->ordered_pairs + index, agent->ordered_pairs + index + 1,
++		        (size_t)(ordered_count - index) * sizeof(*agent->ordered_pairs));
++	} else {
++		JLOG_WARN("Session already has the maximum number of candidate pairs");
++		return -1;
++	}
++	*pos = pair;
++	agent_insert_ordered_pair(agent, pos, ordered_count);
+ 	agent_register_entry_for_candidate_pair(agent, pos, relay_entry);
+ 
+ 	if (agent->mode == AGENT_MODE_CONTROLLING) {
+@@ -2529,6 +2866,19 @@
+ }
+ 
+ int agent_add_candidate_pairs_for_remote(juice_agent_t *agent, ice_candidate_t *remote) {
++	if (agent->config.concurrency_mode == JUICE_CONCURRENCY_MODE_EXTERNAL) {
++		// RFC 8445 §§6.1.2.2 and 6.1.2.4. Pair by address family and use only host bases.
++		// A reflexive local candidate shares its base's check and must not duplicate it.
++		for (int i = 0; i < agent->local.candidates_count; ++i) {
++			ice_candidate_t *local = agent->local.candidates + i;
++			if (local->type == ICE_CANDIDATE_TYPE_HOST &&
++			    local->resolved.addr.ss_family == remote->resolved.addr.ss_family &&
++			    agent_add_candidate_pair(agent, local, remote)) {
++				return -1;
++			}
++		}
++		return 0;
++	}
+ 	// Here is the trick: local non-relayed candidates are undifferentiated for sending.
+ 	// Therefore, we don't need to match remote candidates with local ones.
+ 	if (agent_add_candidate_pair(agent, NULL, remote))
+@@ -2611,6 +2961,9 @@
+ 			                             : MAX_STUN_SERVER_RETRANSMISSION_COUNT;
+ 		}
+ 	}
++	if (agent_new_direct_check(entry)) {
++		return; // Use the shared, priority-ordered pacing slot in agent_bookkeeping().
++	}
+ 
+ 	// Find a time slot
+ 	agent_stun_entry_t *other = agent->entries;
+@@ -2680,6 +3033,7 @@
+ 		agent_stun_entry_t *entry = agent->entries + i;
+ 		if (entry->type == AGENT_STUN_ENTRY_TYPE_CHECK) {
+ 			entry->transaction_id_expired = true;
++			entry->external_request = AGENT_EXTERNAL_REQUEST_NONE;
+ 		}
+ 	}
+ }
+@@ -2687,14 +3041,7 @@
+ void agent_update_ordered_pairs(juice_agent_t *agent) {
+ 	JLOG_VERBOSE("Updating ordered candidate pairs");
+ 	for (int i = 0; i < agent->candidate_pairs_count; ++i) {
+-		ice_candidate_pair_t **begin = agent->ordered_pairs;
+-		ice_candidate_pair_t **end = begin + i;
+-		ice_candidate_pair_t **prev = end;
+-		uint64_t priority = agent->candidate_pairs[i].priority;
+-		while (--prev >= begin && (*prev)->priority < priority)
+-			*(prev + 1) = *prev;
+-
+-		*(prev + 1) = agent->candidate_pairs + i;
++		agent_insert_ordered_pair(agent, agent->candidate_pairs + i, i);
+ 	}
+ }
+ 
+@@ -2890,15 +3237,18 @@
+ 
+ struct juice_external_packet {
+ 	addr_record_t source;
++	addr_record_t local;
+ 	char *data;
+ 	size_t size;
+ 	stun_message_t message;
+ };
+ 
+-JUICE_EXPORT int juice_external_decode(const struct sockaddr *src, size_t src_len, char *data,
++JUICE_EXPORT int juice_external_decode(const struct sockaddr *src, size_t src_len,
++                                       const struct sockaddr *dst, size_t dst_len, char *data,
+                                        size_t size, juice_external_dispatch_t dispatch, void *user_ptr) {
+-	if (!src || !data || !dispatch || src_len > sizeof(struct sockaddr_storage) ||
+-	    src_len < addr_get_len(src) || !is_stun_datagram(data, size)) {
++	if (!src || !dst || !data || !dispatch || src_len > sizeof(struct sockaddr_storage) ||
++	    dst_len > sizeof(struct sockaddr_storage) || src_len < addr_get_len(src) ||
++	    dst_len < addr_get_len(dst) || !is_stun_datagram(data, size)) {
+ 		return JUICE_ERR_INVALID;
+ 	}
+ 
+@@ -2913,6 +3263,9 @@
+ 	packet.source.len = (socklen_t)src_len;
+ 	packet.source.socktype = SOCK_DGRAM;
+ 	addr_unmap_inet6_v4mapped((struct sockaddr *)&packet.source.addr, &packet.source.len);
++	packet.local = (addr_record_t){.len = (socklen_t)dst_len, .socktype = SOCK_DGRAM};
++	memcpy(&packet.local.addr, dst, dst_len);
++	addr_unmap_inet6_v4mapped((struct sockaddr *)&packet.local.addr, &packet.local.len);
+ 
+ 	dispatch(&packet, user_ptr);
+ 	return JUICE_ERR_SUCCESS;
+@@ -2937,32 +3290,51 @@
+ 		    msg->credentials.username[length] != ':') {
+ 			return JUICE_ERR_IGNORED;
+ 		}
++		if (!ice_find_candidate_from_addr(&agent->local, &packet->local, ICE_CANDIDATE_TYPE_HOST)) {
++			return JUICE_ERR_IGNORED;
++		}
+ 	} else if (!STUN_IS_RESPONSE(msg->msg_class) ||
+ 	           !agent_find_entry_from_transaction_id(agent, msg->transaction_id)) {
+ 		return JUICE_ERR_IGNORED;
+ 	}
+ 
+-	if (agent_dispatch_stun(agent, packet->data, packet->size, msg, &packet->source, NULL) != 0) {
++	if (agent_dispatch_stun(agent, packet->data, packet->size, msg, &packet->source, NULL,
++	                        &packet->local) != 0) {
+ 		return JUICE_ERR_FAILED;
+ 	}
+ 	return JUICE_ERR_SUCCESS;
+ }
+ 
+-JUICE_EXPORT int juice_external_selected_remote(juice_agent_t *agent, struct sockaddr *addr,
+-                                                 size_t *addr_len) {
+-	if (!agent || !addr || !addr_len || agent->config.concurrency_mode != JUICE_CONCURRENCY_MODE_EXTERNAL) {
++JUICE_EXPORT int juice_external_selected_pair(const juice_agent_t *agent, juice_external_pair_t *info) {
++	if (!agent || !info || agent->config.concurrency_mode != JUICE_CONCURRENCY_MODE_EXTERNAL) {
+ 		return JUICE_ERR_INVALID;
+ 	}
+-	ice_candidate_t remote;
+-	if (agent_get_selected_candidate_pair(agent, NULL, &remote) || !remote.resolved.len) {
++	const ice_candidate_pair_t *pair = agent->selected_pair;
++	if (!pair || !pair->nominated || !pair->local || !pair->remote) {
+ 		return JUICE_ERR_NOT_AVAIL;
+ 	}
+-	if (*addr_len < remote.resolved.len) {
+-		return JUICE_ERR_TOO_LARGE;
+-	}
+-	memcpy(addr, &remote.resolved.addr, remote.resolved.len);
+-	*addr_len = remote.resolved.len;
++	const ice_candidate_t *local = pair->local;
++	if (pair->valid_local) {
++		local = pair->valid_local;
++	}
++	ice_export_candidate(local, &info->local);
++	ice_export_candidate(pair->remote, &info->remote);
++	ice_export_endpoint(&pair->local->resolved, &info->base);
++	info->priority = pair->priority;
+ 	return JUICE_ERR_SUCCESS;
++}
++
++JUICE_EXPORT int juice_external_is_controlling(const juice_agent_t *agent) {
++	return agent->mode == AGENT_MODE_CONTROLLING;
++}
++
++JUICE_EXPORT void juice_external_get_stats(const juice_agent_t *agent, juice_external_stats_t *stats) {
++	*stats = agent->external_stats;
++	stats->consent_age_ms = UINT64_MAX;
++	const ice_candidate_pair_t *pair = agent->selected_pair;
++	if (pair && pair->nominated && pair->consent_expiry) {
++		stats->consent_age_ms = (uint64_t)(current_timestamp() + CONSENT_TIMEOUT - pair->consent_expiry);
++	}
+ }
+ 
+ JUICE_EXPORT int juice_external_resolve_stun(const char *host, uint16_t port,
+diff --git a/src/agent.h b/src/agent.h
+--- a/src/agent.h
++++ b/src/agent.h
+@@ -98,6 +98,12 @@
+ 	AGENT_STUN_ENTRY_STATE_IDLE
+ } agent_stun_entry_state_t;
+ 
++typedef enum agent_external_request {
++	AGENT_EXTERNAL_REQUEST_NONE,
++	AGENT_EXTERNAL_REQUEST_CHECK,
++	AGENT_EXTERNAL_REQUEST_CONSENT
++} agent_external_request_t;
++
+ typedef struct agent_turn_state {
+ 	turn_map_t map;
+ 	stun_credentials_t credentials;
+@@ -109,6 +115,7 @@
+ 	agent_stun_entry_state_t state;
+ 	agent_mode_t mode;
+ 	ice_candidate_pair_t *pair;
++	const addr_record_t *base; // Explicit source for an external-mode direct check or STUN request.
+ 	addr_record_t record;
+ 	addr_record_t relayed;
+ 	uint8_t transaction_id[STUN_TRANSACTION_ID_SIZE];
+@@ -117,6 +124,9 @@
+ 	int retransmissions;
+ 	bool transaction_id_expired;
+ 	tcp_state_t tcp_state;
++	agent_external_request_t external_request;
++	timestamp_t request_sent;
++	uint64_t triggered_order;
+ 
+ 	// TURN
+ 	agent_turn_state_t *turn;
+@@ -140,14 +150,19 @@
+ 	ice_description_t local;
+ 	ice_description_t remote;
+ 
+-	ice_candidate_pair_t candidate_pairs[MAX_CANDIDATE_PAIRS_COUNT];
+-	ice_candidate_pair_t *ordered_pairs[MAX_CANDIDATE_PAIRS_COUNT];
++	ice_candidate_pair_t *candidate_pairs;
++	ice_candidate_pair_t **ordered_pairs;
+ 	ice_candidate_pair_t *selected_pair;
+ 	int candidate_pairs_count;
+-
+-	agent_stun_entry_t entries[MAX_STUN_ENTRIES_COUNT];
++	int candidate_pairs_capacity;
++
++	agent_stun_entry_t *entries;
+ 	int entries_count;
++	int entries_capacity;
+ 	atomic_ptr(agent_stun_entry_t) selected_entry;
++	juice_external_stats_t external_stats;
++	timestamp_t external_next_check;
++	uint64_t external_trigger_sequence;
+ 
+ 	uint64_t ice_tiebreaker;
+ 	timestamp_t pac_timestamp; // Patiently Awaiting Connectivity timer
+@@ -201,7 +216,7 @@
+                              size_t size, stun_message_t *msg);
+ int agent_dispatch_stun(juice_agent_t *agent, void *buf, size_t size, stun_message_t *msg,
+                         const addr_record_t *src,
+-                        const addr_record_t *relayed); // relayed may be NULL
++                        const addr_record_t *relayed, const addr_record_t *local);
+ int agent_process_stun_binding(juice_agent_t *agent, const stun_message_t *msg,
+                                agent_stun_entry_t *entry, const addr_record_t *src,
+                                const addr_record_t *relayed); // relayed may be NULL
+@@ -228,7 +243,8 @@
+ 
+ int agent_add_local_relayed_candidate(juice_agent_t *agent, const addr_record_t *record);
+ int agent_add_local_reflexive_candidate(juice_agent_t *agent, ice_candidate_type_t type,
+-                                        const addr_record_t *record);
++                                        const addr_record_t *record, const addr_record_t *base,
++                                        uint32_t priority);
+ int agent_add_remote_reflexive_candidate(juice_agent_t *agent, ice_candidate_type_t type,
+                                          uint32_t priority, const addr_record_t *record);
+ int agent_add_local_tcp_active_candidate(juice_agent_t *agent, addr_record_t *record);
+diff --git a/src/conn.c b/src/conn.c
+--- a/src/conn.c
++++ b/src/conn.c
+@@ -267,7 +267,7 @@
+ 		return -1;
+ 
+ 	if (agent->config.concurrency_mode == JUICE_CONCURRENCY_MODE_EXTERNAL) {
+-		return agent->config.external_send((const struct sockaddr *)&dst->addr, dst->len,
++		return agent->config.external_send(NULL, 0, (const struct sockaddr *)&dst->addr, dst->len,
+ 		                                   data, size, agent->config.user_ptr);
+ 	}
+ 
+diff --git a/src/ice.c b/src/ice.c
+--- a/src/ice.c
++++ b/src/ice.c
+@@ -70,6 +70,25 @@
+ 	}
+ 	*value = number;
+ 	return true;
++}
++
++static int parse_numeric_endpoint(const char *host, uint16_t port, addr_record_t *record) {
++	struct sockaddr *addr = (struct sockaddr *)&record->addr;
++	struct sockaddr_in *ipv4 = (struct sockaddr_in *)addr;
++	struct sockaddr_in6 *ipv6 = (struct sockaddr_in6 *)addr;
++	if (inet_pton(AF_INET, host, &ipv4->sin_addr) == 1) {
++		addr->sa_family = AF_INET;
++		record->len = sizeof(*ipv4);
++	} else if (inet_pton(AF_INET6, host, &ipv6->sin6_addr) == 1) {
++		addr->sa_family = AF_INET6;
++		record->len = sizeof(*ipv6);
++		addr_unmap_inet6_v4mapped(addr, &record->len);
++	} else {
++		return ICE_PARSE_ERROR;
++	}
++	addr_set_port(addr, port);
++	record->socktype = SOCK_DGRAM;
++	return 0;
+ }
+ 
+ static int parse_sdp_line(const char *line, ice_description_t *description) {
+@@ -155,6 +174,20 @@
+ 		}
+ 	} else if (strcmp(transport, "UDP") == 0)  {
+ 		candidate->transport = ICE_CANDIDATE_TRANSPORT_UDP;
++		if (candidate->type != ICE_CANDIDATE_TYPE_HOST) {
++			char key[16], host[256 + 1], service[32 + 1];
++			uint32_t port;
++			if (read_sdp_token(&line, key, sizeof(key)) && strcmp(key, "raddr") == 0 &&
++			    read_sdp_token(&line, host, sizeof(host)) &&
++			    read_sdp_token(&line, key, sizeof(key)) && strcmp(key, "rport") == 0 &&
++			    read_sdp_token(&line, service, sizeof(service)) && read_uint32(service, &port) &&
++			    port && port <= UINT16_MAX) {
++				parse_numeric_endpoint(host, (uint16_t)port, &candidate->related);
++				if (addr_is_any((const struct sockaddr *)&candidate->related.addr)) {
++					candidate->related = (addr_record_t){0};
++				}
++			}
++		}
+ 	} else {
+ 		JLOG_WARN("Ignoring candidate with transport %s", transport);
+ 		return ICE_PARSE_IGNORED;
+@@ -209,19 +242,12 @@
+ 	}
+ 
+ 	addr_record_t *record = &candidate->resolved;
++	if (parse_numeric_endpoint(candidate->hostname, (uint16_t)port, record)) {
++		return ICE_PARSE_ERROR;
++	}
+ 	struct sockaddr *addr = (struct sockaddr *)&record->addr;
+ 	struct sockaddr_in *ipv4 = (struct sockaddr_in *)addr;
+ 	struct sockaddr_in6 *ipv6 = (struct sockaddr_in6 *)addr;
+-	if (inet_pton(AF_INET, candidate->hostname, &ipv4->sin_addr) == 1) {
+-		addr->sa_family = AF_INET;
+-		record->len = sizeof(*ipv4);
+-	} else if (inet_pton(AF_INET6, candidate->hostname, &ipv6->sin6_addr) == 1) {
+-		addr->sa_family = AF_INET6;
+-		record->len = sizeof(*ipv6);
+-		addr_unmap_inet6_v4mapped(addr, &record->len);
+-	} else {
+-		return ICE_PARSE_ERROR;
+-	}
+ 	if (addr_is_any(addr) || addr_is_local(addr)) {
+ 		return ICE_PARSE_ERROR;
+ 	}
+@@ -233,8 +259,6 @@
+ 	} else if (IN6_IS_ADDR_MULTICAST(&ipv6->sin6_addr)) {
+ 		return ICE_PARSE_ERROR;
+ 	}
+-	addr_set_port(addr, (uint16_t)port);
+-	record->socktype = SOCK_DGRAM;
+ 	return 0;
+ }
+ 
+@@ -360,19 +384,14 @@
+ }
+ 
+ void ice_sort_candidates(ice_description_t *description) {
+-	// In-place insertion sort
+-	ice_candidate_t *begin = description->candidates;
+-	ice_candidate_t *end = begin + description->candidates_count;
+-	ice_candidate_t *cur = begin;
+-	while (++cur < end) {
+-		uint32_t priority = cur->priority;
+-		ice_candidate_t *prev = cur;
+-		ice_candidate_t tmp = *prev;
+-		while (--prev >= begin && prev->priority < priority) {
+-			*(prev + 1) = *prev;
+-		}
+-		if (prev + 1 != cur)
+-			*(prev + 1) = tmp;
++	for (int i = 1; i < description->candidates_count; ++i) {
++		ice_candidate_t candidate = description->candidates[i];
++		int pos = i;
++		while (pos > 0 && description->candidates[pos - 1].priority < candidate.priority) {
++			description->candidates[pos] = description->candidates[pos - 1];
++			--pos;
++		}
++		description->candidates[pos] = candidate;
+ 	}
+ }
+ 
+@@ -442,6 +461,7 @@
+ 	const char *type = NULL;
+ 	const char *suffix = NULL;
+ 	const char *transport = NULL;
++	char related_text[80];
+ 
+ 	switch (candidate->type) {
+ 	case ICE_CANDIDATE_TYPE_HOST:
+@@ -462,6 +482,14 @@
+ 		JLOG_ERROR("Unknown candidate type");
+ 		return -1;
+ 	}
++	if (candidate->type == ICE_CANDIDATE_TYPE_SERVER_REFLEXIVE && candidate->related.len) {
++		char host[INET6_ADDRSTRLEN], port[6];
++		if (getnameinfo((const struct sockaddr *)&candidate->related.addr, candidate->related.len,
++		                host, sizeof(host), port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV) == 0) {
++			snprintf(related_text, sizeof(related_text), "raddr %s rport %s", host, port);
++			suffix = related_text;
++		}
++	}
+ 
+ 	switch (candidate->transport) {
+ 		case  ICE_CANDIDATE_TRANSPORT_UDP:
+@@ -501,11 +529,18 @@
+ 	// or remote See https://www.rfc-editor.org/rfc/rfc8445.html#section-6.1.2.3
+ 	if (!pair->local && !pair->remote)
+ 		return 0;
+-	uint64_t local_priority =
+-	    pair->local
+-	        ? pair->local->priority
+-	        : ice_compute_priority(ICE_CANDIDATE_TYPE_HOST, pair->remote->resolved.addr.ss_family,
+-	                               pair->remote->component, 0, pair->remote->transport);
++	const ice_candidate_t *local = pair->local;
++	if (pair->valid_local) {
++		local = pair->valid_local;
++	}
++	uint64_t local_priority;
++	if (local) {
++		local_priority = local->priority;
++	} else {
++		local_priority = ice_compute_priority(ICE_CANDIDATE_TYPE_HOST,
++		                                      pair->remote->resolved.addr.ss_family,
++		                                      pair->remote->component, 0, pair->remote->transport);
++	}
+ 	uint64_t remote_priority =
+ 	    pair->remote
+ 	        ? pair->remote->priority
+@@ -600,6 +635,53 @@
+     return p;
+ }
+ 
++void ice_export_endpoint(const addr_record_t *record, juice_external_endpoint_t *endpoint) {
++	*endpoint = (juice_external_endpoint_t){0};
++	if (!record || !record->len) {
++		return;
++	}
++	endpoint->family = record->addr.ss_family;
++	endpoint->port = addr_get_port((const struct sockaddr *)&record->addr);
++	if (endpoint->family == AF_INET) {
++		const struct sockaddr_in *address = (const struct sockaddr_in *)&record->addr;
++		memcpy(endpoint->address, &address->sin_addr, 4);
++	} else if (endpoint->family == AF_INET6) {
++		const struct sockaddr_in6 *address = (const struct sockaddr_in6 *)&record->addr;
++		memcpy(endpoint->address, &address->sin6_addr, 16);
++		endpoint->scope_id = address->sin6_scope_id;
++	}
++}
++
++void ice_export_candidate(const ice_candidate_t *candidate, juice_external_candidate_t *info) {
++	*info = (juice_external_candidate_t){0};
++	switch (candidate->type) {
++	case ICE_CANDIDATE_TYPE_HOST:
++		info->type = JUICE_EXTERNAL_CANDIDATE_HOST;
++		break;
++	case ICE_CANDIDATE_TYPE_SERVER_REFLEXIVE:
++		info->type = JUICE_EXTERNAL_CANDIDATE_SRFLX;
++		break;
++	case ICE_CANDIDATE_TYPE_PEER_REFLEXIVE:
++		info->type = JUICE_EXTERNAL_CANDIDATE_PRFLX;
++		break;
++	default:
++		break;
++	}
++	info->priority = candidate->priority;
++	memcpy(info->foundation, candidate->foundation, sizeof(info->foundation));
++	ice_export_endpoint(&candidate->resolved, &info->endpoint);
++	ice_export_endpoint(&candidate->related, &info->related);
++}
++
++JUICE_EXPORT int juice_external_parse_candidate(const char *sdp, juice_external_candidate_t *info) {
++	ice_candidate_t candidate;
++	if (!sdp || !info || ice_parse_candidate_sdp(sdp, &candidate, true)) {
++		return JUICE_ERR_INVALID;
++	}
++	ice_export_candidate(&candidate, info);
++	return JUICE_ERR_SUCCESS;
++}
++
+ bool ice_is_valid_string(const char *str) {
+ 	if (!str)
+ 		return false;
+diff --git a/src/ice.h b/src/ice.h
+--- a/src/ice.h
++++ b/src/ice.h
+@@ -54,6 +54,7 @@
+ 	char hostname[256 + 1];
+ 	char service[32 + 1];
+ 	addr_record_t resolved;
++	addr_record_t related;
+ } ice_candidate_t;
+ 
+ typedef struct ice_description {
+@@ -75,7 +76,9 @@
+ typedef struct ice_candidate_pair {
+ 	ice_candidate_t *local;
+ 	ice_candidate_t *remote;
++	ice_candidate_t *valid_local;
+ 	uint64_t priority;
++	int entry_index;
+ 	ice_candidate_pair_state_t state;
+ 	bool nominated;
+ 	bool nomination_requested;
+@@ -114,6 +117,8 @@
+ 
+ uint32_t ice_compute_priority(ice_candidate_type_t type, int family, int component, int index,
+                               ice_candidate_transport_t transport);
++void ice_export_endpoint(const addr_record_t *record, juice_external_endpoint_t *endpoint);
++void ice_export_candidate(const ice_candidate_t *candidate, juice_external_candidate_t *info);
+ 
+ bool ice_is_valid_string(const char *str);
+ 

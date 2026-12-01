@@ -1,0 +1,50 @@
+function(wtf_add_private_juice)
+    set(source "${PROJECT_SOURCE_DIR}/deps/libjuice")
+    if(NOT EXISTS "${source}/include/juice/juice.h")
+        message(FATAL_ERROR "Initialize the libjuice submodule to build experimental ICE")
+    endif()
+    wtf_apply_vendor_patch_series("${source}"
+        "${PROJECT_SOURCE_DIR}/cmake/patches/libjuice/0001-external-udp-and-trickle-pac.patch"
+        "${PROJECT_SOURCE_DIR}/cmake/patches/libjuice/0002-omit-peer-log-values.patch"
+        "${PROJECT_SOURCE_DIR}/cmake/patches/libjuice/0003-explicit-candidate-pairs.patch")
+
+    # Embed the object files so static libwtf archives also carry the dependency.
+    # libwtf supplies the juice_log_* sink for this build instead of libjuice's log.c.
+    set(sources addr agent crc32 const_time conn conn_poll conn_thread conn_mux base64
+        hash hmac ice juice random stun timestamp tcp turn udp)
+    list(TRANSFORM sources PREPEND "${source}/src/")
+    list(TRANSFORM sources APPEND ".c")
+    add_library(wtf_private_juice OBJECT ${sources})
+    set_target_properties(wtf_private_juice PROPERTIES POSITION_INDEPENDENT_CODE ON
+        C_VISIBILITY_PRESET hidden)
+    target_compile_definitions(wtf_private_juice PRIVATE JUICE_STATIC NO_SERVER USE_NETTLE=0)
+    target_include_directories(wtf_private_juice PRIVATE "${source}/include/juice")
+    set(WTF_JUICE_INCLUDE_DIR "${source}/include" PARENT_SCOPE)
+endfunction()
+
+function(wtf_ice_exports darwin linux windows)
+    set(header "${PROJECT_SOURCE_DIR}/include/wtf_ice.h")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${header}")
+    file(STRINGS "${header}" declarations REGEX "^WTF_API ")
+    file(READ "${PROJECT_SOURCE_DIR}/cmake/export/darwin/exports.txt" darwin_text)
+    file(READ "${PROJECT_SOURCE_DIR}/cmake/export/linux/exports.txt" linux_text)
+    file(READ "${PROJECT_SOURCE_DIR}/cmake/export/windows/wtf.def.in" windows_text)
+    set(linux_symbols "")
+    foreach(declaration IN LISTS declarations)
+        string(REGEX MATCH "wtf_[a-z_]+\\(" symbol "${declaration}")
+        string(REPLACE "(" "" symbol "${symbol}")
+        string(APPEND darwin_text "_${symbol}\n")
+        string(APPEND linux_symbols "${symbol}; ")
+        string(APPEND windows_text "    ${symbol}\n")
+    endforeach()
+    string(REPLACE "global: " "global: ${linux_symbols}" linux_text "${linux_text}")
+    set(darwin_file "${CMAKE_CURRENT_BINARY_DIR}/wtf-ice.darwin.exports")
+    set(linux_file "${CMAKE_CURRENT_BINARY_DIR}/wtf-ice.linux.exports")
+    set(windows_file "${CMAKE_CURRENT_BINARY_DIR}/wtf-ice.def.in")
+    file(CONFIGURE OUTPUT "${darwin_file}" CONTENT "${darwin_text}" @ONLY)
+    file(CONFIGURE OUTPUT "${linux_file}" CONTENT "${linux_text}" @ONLY)
+    file(CONFIGURE OUTPUT "${windows_file}" CONTENT "${windows_text}" @ONLY)
+    set(${darwin} "${darwin_file}" PARENT_SCOPE)
+    set(${linux} "${linux_file}" PARENT_SCOPE)
+    set(${windows} "${windows_file}" PARENT_SCOPE)
+endfunction()
