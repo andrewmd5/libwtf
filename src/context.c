@@ -4,6 +4,9 @@
 #include "types.h"
 #include "utils.h"
 #include "wtf.h"
+#ifdef WTF_EXPERIMENTAL_ICE
+#include "ice.h"
+#endif
 
 wtf_result_t wtf_context_create(const wtf_context_config_t* config, wtf_context_t** context)
 {
@@ -23,8 +26,11 @@ wtf_result_t wtf_context_create(const wtf_context_config_t* config, wtf_context_
     }
 
     memset(ctx, 0, sizeof(*ctx));
+#ifdef WTF_EXPERIMENTAL_ICE
+    atomic_init(&ctx->ice_runtime, 0);
+#endif
     ctx->config = *config;
-    ctx->log_level = config->log_level;
+    atomic_init(&ctx->log_level, config->log_level);
     ctx->log_callback = config->log_callback;
     ctx->log_user_context = config->log_user_context;
 
@@ -96,6 +102,10 @@ void wtf_context_destroy(wtf_context_t* context)
         wtf_client_destroy((wtf_client_t*)client);
     }
 
+#ifdef WTF_EXPERIMENTAL_ICE
+    wtf_ice_runtime_destroy(ctx);
+#endif
+
     mtx_lock(&ctx->mutex);
 
     if (ctx->registration) {
@@ -122,9 +132,7 @@ wtf_result_t wtf_context_set_log_level(wtf_context_t* context, wtf_log_level_t l
 
     wtf_context* ctx = context;
 
-    mtx_lock(&ctx->mutex);
-    ctx->log_level = level;
-    mtx_unlock(&ctx->mutex);
+    atomic_store_explicit(&ctx->log_level, level, memory_order_relaxed);
 
     return WTF_SUCCESS;
 }

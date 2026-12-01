@@ -22,6 +22,11 @@ if(WTF_BUILD_CPP)
     target_link_libraries(wtf_echo_cpp PRIVATE WebTransport::cpp)
 endif()
 
+if(WTF_EXPERIMENTAL_ICE AND UNIX)
+    add_executable(wtf_ice_echo ice_echo.c)
+    target_link_libraries(wtf_ice_echo PRIVATE wtf Threads::Threads)
+endif()
+
 # Copy certificates if they exist
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/certs")
     file(COPY certs DESTINATION ${CMAKE_BINARY_DIR})

@@ -13,6 +13,14 @@ void wtf_connection_destroy(wtf_connection* conn);
 void wtf_connection_add_ref(wtf_connection* conn);
 void wtf_connection_release(wtf_connection* conn);
 void wtf_connection_close_transport(wtf_connection* conn, bool shutdown);
+typedef enum {
+    WTF_TRANSPORT_GET_PARAM,
+    WTF_TRANSPORT_SET_PARAM,
+    WTF_TRANSPORT_SHUTDOWN
+} wtf_transport_operation;
+
+QUIC_STATUS wtf_connection_transport(wtf_connection* conn, wtf_transport_operation operation,
+    uint32_t param, uint32_t* size, void* buffer);
 wtf_result_t wtf_connection_get_statistics(wtf_connection* conn, QUIC_STATISTICS_V2* stats,
                                             uint32_t* size);
 wtf_session* wtf_connection_find_session(wtf_connection* conn, uint64_t session_id);

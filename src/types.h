@@ -444,6 +444,10 @@ typedef struct wtf_connection {
     wtf_connection_validator_t connection_validator;
     wtf_session_callback_t session_callback;
     void* user_context;
+#ifdef WTF_EXPERIMENTAL_ICE
+    wtf_ice_t* ice;
+    wtf_ice_t* ice_replacement;
+#endif
 } wtf_connection;
 
 typedef struct wtf_server {
@@ -488,6 +492,9 @@ typedef struct wtf_client {
 
     mtx_t mutex;
     cnd_t connected;
+#ifdef WTF_EXPERIMENTAL_ICE
+    wtf_ice_t* ice;
+#endif
 } wtf_client;
 
 typedef struct wtf_context {
@@ -501,9 +508,12 @@ typedef struct wtf_context {
 
     wtf_log_callback_t log_callback;
     void* log_user_context;
-    wtf_log_level_t log_level;
+    _Atomic(wtf_log_level_t) log_level;
 
     mtx_t mutex;
+#ifdef WTF_EXPERIMENTAL_ICE
+    atomic_uintptr_t ice_runtime;
+#endif
 } wtf_context;
 
 //! Unpacked send context

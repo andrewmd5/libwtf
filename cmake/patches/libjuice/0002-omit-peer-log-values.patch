@@ -1,0 +1,111 @@
+diff --git a/src/agent.c b/src/agent.c
+--- a/src/agent.c
++++ b/src/agent.c
+@@ -1309,15 +1309,14 @@
+ 		strcpy(username, msg->credentials.username);
+ 		char *separator = strchr(username, ':');
+ 		if (!separator) {
+-			JLOG_WARN("STUN username invalid, username=\"%s\"", username);
++			JLOG_WARN("STUN username invalid");
+ 			return -1;
+ 		}
+ 		*separator = '\0';
+ 		const char *local_ufrag = username;
+ 		const char *remote_ufrag = separator + 1;
+ 		if (strcmp(local_ufrag, agent->local.ice_ufrag) != 0) {
+-			JLOG_WARN("STUN local ufrag check failed, expected=\"%s\", actual=\"%s\"",
+-			          agent->local.ice_ufrag, local_ufrag);
++			JLOG_WARN("STUN local ufrag check failed");
+ 			return -1;
+ 		}
+ 		// RFC 8445 7.3. STUN Server Procedures:
+@@ -1326,8 +1325,7 @@
+ 		// immediately generate a response.
+ 		if (*agent->remote.ice_ufrag != '\0' &&
+ 		    strcmp(remote_ufrag, agent->remote.ice_ufrag) != 0) {
+-			JLOG_WARN("STUN remote ufrag check failed, expected=\"%s\", actual=\"%s\"",
+-			          agent->remote.ice_ufrag, remote_ufrag);
++			JLOG_WARN("STUN remote ufrag check failed");
+ 			return -1;
+ 		}
+ 	}
+diff --git a/src/conn_mux.c b/src/conn_mux.c
+--- a/src/conn_mux.c
++++ b/src/conn_mux.c
+@@ -362,7 +362,7 @@
+ 		strcpy(username, msg.credentials.username);
+ 		char *separator = strchr(username, ':');
+ 		if (!separator) {
+-			JLOG_WARN("STUN username invalid, username=\"%s\"", username);
++			JLOG_WARN("STUN username invalid");
+ 			return NULL;
+ 		}
+ 		*separator = '\0';
+diff --git a/src/stun.c b/src/stun.c
+--- a/src/stun.c
++++ b/src/stun.c
+@@ -681,16 +681,8 @@
+ 		if (msg->error_code == 401 || msg->error_code == 438) { // Unauthenticated or Stale Nonce
+ 			JLOG_DEBUG("Got STUN error code %u", msg->error_code);
+ 
+-		} else if (JLOG_INFO_ENABLED) {
+-			size_t reason_length = length - sizeof(struct stun_value_error_code);
+-			if (reason_length >= STUN_MAX_ERROR_REASON_LEN)
+-				reason_length = STUN_MAX_ERROR_REASON_LEN - 1;
+-
+-			char buffer[STUN_MAX_ERROR_REASON_LEN];
+-			memcpy(buffer, (const char *)error->reason, reason_length);
+-			buffer[reason_length] = '\0';
+-
+-			JLOG_INFO("Got STUN error code %u, reason \"%s\"", msg->error_code, buffer);
++		} else {
++			JLOG_INFO("Got STUN error code %u", msg->error_code);
+ 		}
+ 		break;
+ 	}
+@@ -711,7 +703,6 @@
+ 		}
+ 		memcpy(msg->credentials.username, (const char *)attr->value, length);
+ 		msg->credentials.username[length] = '\0';
+-		JLOG_VERBOSE("Got username: %s", msg->credentials.username);
+ 		break;
+ 	}
+ 	case STUN_ATTR_MESSAGE_INTEGRITY: {
+@@ -761,7 +752,6 @@
+ 		}
+ 		memcpy(msg->credentials.realm, (const char *)attr->value, length);
+ 		msg->credentials.realm[length] = '\0';
+-		JLOG_VERBOSE("Got realm: %s", msg->credentials.realm);
+ 		break;
+ 	}
+ 	case STUN_ATTR_NONCE: {
+@@ -772,7 +762,6 @@
+ 		}
+ 		memcpy(msg->credentials.nonce, (const char *)attr->value, length);
+ 		msg->credentials.nonce[length] = '\0';
+-		JLOG_VERBOSE("Got nonce: %s", msg->credentials.nonce);
+ 
+ 		// If the nonce of a response starts with the nonce cookie, decode the Security Feature bits
+ 		// See https://www.rfc-editor.org/rfc/rfc8489.html#section-9.2
+@@ -791,9 +780,7 @@
+ 				JLOG_VERBOSE("Nonce has cookie, Security Feature bits are 0x%lX",
+ 				             (unsigned long)*security_bits);
+ 			} else {
+-				JLOG_WARN("Nonce has cookie, but the encoded Security Feature bits field \"%s\" is "
+-				          "invalid",
+-				          encoded_security_bits);
++				JLOG_WARN("STUN nonce has invalid Security Feature bits");
+ 				security_bits = 0;
+ 			}
+ 		} else if (msg->msg_class == STUN_CLASS_RESP_ERROR) {
+@@ -888,10 +875,6 @@
+ 			JLOG_WARN("STUN software attribute value too long, length=%zu", length);
+ 			return -1;
+ 		}
+-		char buffer[STUN_MAX_SOFTWARE_LEN];
+-		memcpy(buffer, (const char *)attr->value, length);
+-		buffer[length] = '\0';
+-		JLOG_VERBOSE("Remote agent is \"%s\"", buffer);
+ 		break;
+ 	}
+ 	case STUN_ATTR_PRIORITY: {

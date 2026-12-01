@@ -59,6 +59,8 @@ const char* wtf_result_to_string(wtf_result_t result)
             return "Flow control error";
         case WTF_ERROR_NOT_SUPPORTED:
             return "Not supported by the QUIC backend";
+        case WTF_ERROR_ADDRESS_IN_USE:
+            return "Address already in use";
         default:
             return "Unknown error";
     }

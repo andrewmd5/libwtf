@@ -36,6 +36,7 @@ typedef struct wtf_client wtf_client_t;
 typedef struct wtf_session wtf_session_t;
 typedef struct wtf_stream wtf_stream_t;
 typedef struct wtf_connection_request_handle wtf_connection_request_handle_t;
+typedef struct wtf_ice wtf_ice_t;
 
 // #endregion
 
@@ -65,7 +66,8 @@ typedef enum {
     WTF_ERROR_TLS_HANDSHAKE_FAILED,
     WTF_ERROR_PROTOCOL_VIOLATION,
     WTF_ERROR_FLOW_CONTROL,
-    WTF_ERROR_NOT_SUPPORTED
+    WTF_ERROR_NOT_SUPPORTED,
+    WTF_ERROR_ADDRESS_IN_USE
 } wtf_result_t;
 
 //! Logging levels for debugging and monitoring
@@ -242,6 +244,7 @@ typedef enum {
     WTF_SESSION_EVENT_DATAGRAM_SEND_STATE_CHANGE,  //! This event indicates a state change for a
                                                    //! previous unreliable datagram send
     WTF_SESSION_EVENT_DATAGRAM_RECEIVED,           //! Datagram received on session
+    WTF_SESSION_EVENT_ICE_MIGRATION_COMPLETE,     //! Experimental ICE path switch completed
 } wtf_session_event_type_t;
 
 //! Stream event types for callback notifications
@@ -327,6 +330,11 @@ typedef struct {
             uint32_t length;     //! Size of data in bytes
             const uint8_t* data;  //! Valid only until the session callback returns
         } datagram_received;
+
+        struct {
+            wtf_ice_t* ice;       //! Borrowed replacement generation
+            wtf_result_t result;  //! Success means the replacement path is active
+        } ice_migration_complete;
     };
 } wtf_session_event_t;
 

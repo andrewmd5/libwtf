@@ -1,4 +1,7 @@
 #include "conn.h"
+#ifdef WTF_EXPERIMENTAL_ICE
+#include "ice.h"
+#endif
 
 #include "client.h"
 #include "datagram.h"
@@ -332,6 +335,10 @@ static void wtf_connection_dispose(wtf_connection* conn)
     }
     conn->destroyed = true;
 
+#ifdef WTF_EXPERIMENTAL_ICE
+    wtf_ice_conn_closed(conn, WTF_ICE_CONNECTION_DISPOSED);
+#endif
+
     mtx_lock(&conn->sessions_mutex);
     for (session_map_itr itr = session_map_first(&conn->sessions); !session_map_is_end(itr);
          itr = session_map_next(itr)) {
@@ -414,14 +421,14 @@ void wtf_connection_close_transport(wtf_connection* conn, bool shutdown)
     wtf_connection_finish_transport_close(conn);
 }
 
-wtf_result_t wtf_connection_get_statistics(wtf_connection* conn, QUIC_STATISTICS_V2* stats,
-                                            uint32_t* size)
+QUIC_STATUS wtf_connection_transport(wtf_connection* conn, wtf_transport_operation operation,
+    uint32_t param, uint32_t* size, void* buffer)
 {
     mtx_lock(&conn->transport_mutex);
     HQUIC handle = conn->quic_connection;
     if (!handle || conn->transport_closing) {
         mtx_unlock(&conn->transport_mutex);
-        return WTF_ERROR_INVALID_STATE;
+        return QUIC_STATUS_INVALID_STATE;
     }
     const QUIC_API_TABLE* api = conn->context->quic_api;
     QUIC_CONNECTION_CLOSE_FN close = api->ConnectionClose;
@@ -430,7 +437,19 @@ wtf_result_t wtf_connection_get_statistics(wtf_connection* conn, QUIC_STATISTICS
 
     // GetParam can wait for a worker that is delivering SHUTDOWN_COMPLETE.
     // Pin the handle across the call without holding the mutex.
-    QUIC_STATUS status = api->GetParam(handle, QUIC_PARAM_CONN_STATISTICS_V2, size, stats);
+    QUIC_STATUS status = QUIC_STATUS_INVALID_PARAMETER;
+    switch (operation) {
+        case WTF_TRANSPORT_GET_PARAM:
+            status = api->GetParam(handle, param, size, buffer);
+            break;
+        case WTF_TRANSPORT_SET_PARAM:
+            status = api->SetParam(handle, param, *size, buffer);
+            break;
+        case WTF_TRANSPORT_SHUTDOWN:
+            api->ConnectionShutdown(handle, QUIC_CONNECTION_SHUTDOWN_FLAG_NONE, 0);
+            status = QUIC_STATUS_SUCCESS;
+            break;
+    }
 
     HQUIC deferred = NULL;
     mtx_lock(&conn->transport_mutex);
@@ -445,8 +464,18 @@ wtf_result_t wtf_connection_get_statistics(wtf_connection* conn, QUIC_STATISTICS
         wtf_connection_finish_transport_close(conn);
     }
 
-    return status == QUIC_STATUS_INVALID_STATE ? WTF_ERROR_INVALID_STATE
-                                               : wtf_quic_status_to_result(status);
+    return status;
+}
+
+wtf_result_t wtf_connection_get_statistics(wtf_connection* conn, QUIC_STATISTICS_V2* stats,
+                                            uint32_t* size)
+{
+    QUIC_STATUS status = wtf_connection_transport(conn, WTF_TRANSPORT_GET_PARAM,
+                                                  QUIC_PARAM_CONN_STATISTICS_V2, size, stats);
+    if (status == QUIC_STATUS_INVALID_STATE) {
+        return WTF_ERROR_INVALID_STATE;
+    }
+    return wtf_quic_status_to_result(status);
 }
 
 QUIC_STATUS QUIC_API wtf_connection_callback(HQUIC Connection, void* Context,
@@ -628,6 +657,9 @@ QUIC_STATUS QUIC_API wtf_connection_callback(HQUIC Connection, void* Context,
         }
 
         case QUIC_CONNECTION_EVENT_SHUTDOWN_COMPLETE: {
+#ifdef WTF_EXPERIMENTAL_ICE
+            wtf_ice_conn_closed(conn, WTF_ICE_CONNECTION_SHUTDOWN_COMPLETE);
+#endif
             WTF_LOG_INFO(conn->context, "conn", "Connection shutdown complete");
 
             conn->state = WTF_CONNECTION_STATE_CLOSED;
@@ -708,6 +740,17 @@ QUIC_STATUS QUIC_API wtf_connection_callback(HQUIC Connection, void* Context,
                          Event->IDEAL_PROCESSOR_CHANGED.IdealProcessor);
             return QUIC_STATUS_SUCCESS;
         }
+
+#ifdef WTF_EXPERIMENTAL_ICE
+        case QUIC_CONNECTION_EVENT_WTF_ICE_MIGRATION_COMPLETE:
+            wtf_ice_migration_completed(conn, Event->WTF_ICE_MIGRATION_COMPLETE.Status);
+            return QUIC_STATUS_SUCCESS;
+
+        case QUIC_CONNECTION_EVENT_PEER_ADDRESS_CHANGED:
+            conn->peer_address = *Event->PEER_ADDRESS_CHANGED.Address;
+            wtf_ice_peer_address_changed(conn, &conn->peer_address);
+            return QUIC_STATUS_SUCCESS;
+#endif
 
         case QUIC_CONNECTION_EVENT_DATAGRAM_STATE_CHANGED: {
 #ifdef WTF_QUIC_BACKEND_NETWORK

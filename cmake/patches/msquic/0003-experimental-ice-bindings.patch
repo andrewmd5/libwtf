@@ -1,0 +1,758 @@
+diff --git a/src/core/binding.c b/src/core/binding.c
+--- a/src/core/binding.c
++++ b/src/core/binding.c
+@@ -61,6 +61,16 @@
+ 
+     Binding->RefCount = 0; // No refs until it's added to the library's list
+     Binding->Exclusive = !(UdpConfig->Flags & CXPLAT_SOCKET_FLAG_SHARE);
++#ifdef WTF_EXPERIMENTAL_ICE
++    Binding->WtfIceEnabled = !!(UdpConfig->Flags & CXPLAT_SOCKET_FLAG_WTF_ICE);
++    if (Binding->WtfIceEnabled) {
++        // ICE connections use routable CIDs even on dedicated bindings.
++        Binding->Exclusive = FALSE;
++    }
++    Binding->WtfIceReceive = NULL;
++    Binding->WtfIceContext = NULL;
++    Binding->WtfIceProbeOrigin = NULL;
++#endif
+     Binding->ServerOwned = !!(UdpConfig->Flags & CXPLAT_SOCKET_SERVER_OWNED);
+     Binding->Connected = UdpConfig->RemoteAddress == NULL ? FALSE : TRUE;
+     Binding->Partitioned = !!(UdpConfig->Flags & CXPLAT_SOCKET_FLAG_PARTITIONED);
+@@ -1531,6 +1541,17 @@
+                 Packets->SourceCid);
+     }
+ 
++#ifdef WTF_EXPERIMENTAL_ICE
++    if (Connection == NULL && !Binding->ServerOwned && Binding->WtfIceEnabled) {
++        CxPlatDispatchRwLockAcquireShared(&Binding->RwLock, PrevIrql);
++        if (Binding->WtfIceProbeOrigin != NULL) {
++            Connection = QuicLookupFindConnectionByLocalCid(
++                &Binding->WtfIceProbeOrigin->Lookup, Packets->DestCid, Packets->DestCidLen);
++        }
++        CxPlatDispatchRwLockReleaseShared(&Binding->RwLock, PrevIrql);
++    }
++
++#endif
+     if (Connection == NULL) {
+ 
+         //
+@@ -1701,6 +1722,26 @@
+         //
+         DatagramChain = Datagram->Next;
+         Datagram->Next = NULL;
++#ifdef WTF_EXPERIMENTAL_ICE
++
++        if (Binding->WtfIceEnabled) {
++            const uint8_t* Bytes = Datagram->Buffer;
++            BOOLEAN IsStun =
++                Datagram->BufferLength >= 20 && !(Bytes[0] & 0xc0) &&
++                Bytes[4] == 0x21 && Bytes[5] == 0x12 && Bytes[6] == 0xa4 && Bytes[7] == 0x42 &&
++                (((uint16_t)Bytes[2] << 8) | Bytes[3]) + 20 == Datagram->BufferLength;
++            CxPlatDispatchRwLockAcquireShared(&Binding->RwLock, PrevIrql);
++            BOOLEAN Deliver = Binding->WtfIceReceive &&
++                Binding->WtfIceReceive(Binding->WtfIceContext, &Datagram->Route->LocalAddress,
++                    &Datagram->Route->RemoteAddress, Bytes, Datagram->BufferLength, IsStun);
++            CxPlatDispatchRwLockReleaseShared(&Binding->RwLock, PrevIrql);
++            if (IsStun || !Deliver) {
++                *ReleaseChainTail = Datagram;
++                ReleaseChainTail = &Datagram->Next;
++                continue;
++            }
++        }
++#endif
+ 
+         QUIC_RX_PACKET* Packet = (QUIC_RX_PACKET*)Datagram;
+         Packet->PacketId =
+@@ -1911,3 +1952,65 @@
+     }
+     CxPlatDispatchRwLockReleaseShared(&Binding->RwLock, PrevIrql);
+ }
++#ifdef WTF_EXPERIMENTAL_ICE
++
++QUIC_STATUS QUIC_API
++QuicWtfIceBindingOpen(const QUIC_ADDR* Local, BOOLEAN Server, QUIC_WTF_ICE_RECEIVE Receive,
++                      void* Context, QUIC_WTF_ICE_BINDING* Binding)
++{
++    CXPLAT_UDP_CONFIG Config = {0};
++    Config.LocalAddress = Local;
++    Config.Flags = CXPLAT_SOCKET_FLAG_WTF_ICE;
++    if (Server) {
++        Config.Flags |= CXPLAT_SOCKET_SERVER_OWNED;
++    }
++#ifdef QUIC_COMPARTMENT_ID
++    Config.CompartmentId = QuicCompartmentIdGetCurrent();
++#endif
++    QUIC_STATUS Status = QuicLibraryGetBinding(&Config, Binding);
++    if (QUIC_SUCCEEDED(Status)) {
++        CxPlatDispatchRwLockAcquireExclusive(&(*Binding)->RwLock, PrevIrql);
++        (*Binding)->WtfIceReceive = Receive;
++        (*Binding)->WtfIceContext = Context;
++        CxPlatDispatchRwLockReleaseExclusive(&(*Binding)->RwLock, PrevIrql);
++    }
++    return Status;
++}
++
++void QUIC_API QuicWtfIceBindingClose(QUIC_WTF_ICE_BINDING Binding)
++{
++    CxPlatDispatchRwLockAcquireExclusive(&Binding->RwLock, PrevIrql);
++    Binding->WtfIceReceive = NULL;
++    Binding->WtfIceContext = NULL;
++    CxPlatDispatchRwLockReleaseExclusive(&Binding->RwLock, PrevIrql);
++    QuicLibraryReleaseBinding(Binding);
++}
++
++void QUIC_API QuicWtfIceBindingGetAddress(QUIC_WTF_ICE_BINDING Binding, QUIC_ADDR* Address)
++{
++    QuicBindingGetLocalAddress(Binding, Address);
++}
++
++QUIC_STATUS QUIC_API
++QuicWtfIceBindingSend(QUIC_WTF_ICE_BINDING Binding, const QUIC_ADDR* Local, const QUIC_ADDR* Remote,
++                      const uint8_t* Payload, uint16_t Length)
++{
++    CXPLAT_ROUTE Route = {0};
++    Route.LocalAddress = *Local;
++    Route.RemoteAddress = *Remote;
++    Route.State = RouteResolved;
++    CXPLAT_SEND_CONFIG Config = { &Route, 0, CXPLAT_ECN_NON_ECT, 0, CXPLAT_DSCP_CS0 };
++    CXPLAT_SEND_DATA* Data = CxPlatSendDataAlloc(Binding->Socket, &Config);
++    if (!Data) {
++        return QUIC_STATUS_OUT_OF_MEMORY;
++    }
++    QUIC_BUFFER* Buffer = CxPlatSendDataAllocBuffer(Data, Length);
++    if (!Buffer) {
++        CxPlatSendDataFree(Data);
++        return QUIC_STATUS_OUT_OF_MEMORY;
++    }
++    CxPlatCopyMemory(Buffer->Buffer, Payload, Length);
++    CxPlatSocketSend(Binding->Socket, &Route, Data);
++    return QUIC_STATUS_SUCCESS;
++}
++#endif
+diff --git a/src/core/binding.h b/src/core/binding.h
+--- a/src/core/binding.h
++++ b/src/core/binding.h
+@@ -184,6 +184,13 @@
+ // remote IP address.
+ //
+ typedef struct QUIC_BINDING {
++#ifdef WTF_EXPERIMENTAL_ICE
++    BOOLEAN WtfIceEnabled;
++    QUIC_WTF_ICE_RECEIVE WtfIceReceive;
++    void* WtfIceContext;
++    struct QUIC_BINDING* WtfIceProbeOrigin;
++
++#endif
+ 
+     //
+     // The link in the library's global list of bindings.
+@@ -567,3 +574,14 @@
+     CxPlatDispatchLockRelease(&Partition->StatelessRetryKeysLock);
+     return QUIC_SUCCEEDED(Status);
+ }
++#ifdef WTF_EXPERIMENTAL_ICE
++
++QUIC_STATUS QUIC_API
++QuicWtfIceBindingOpen(const QUIC_ADDR*, BOOLEAN, QUIC_WTF_ICE_RECEIVE,
++                      void*, QUIC_WTF_ICE_BINDING*);
++void QUIC_API QuicWtfIceBindingClose(QUIC_WTF_ICE_BINDING);
++void QUIC_API QuicWtfIceBindingGetAddress(QUIC_WTF_ICE_BINDING, QUIC_ADDR*);
++QUIC_STATUS QUIC_API
++QuicWtfIceBindingSend(QUIC_WTF_ICE_BINDING, const QUIC_ADDR*, const QUIC_ADDR*,
++                      const uint8_t*, uint16_t);
++#endif
+diff --git a/src/core/connection.c b/src/core/connection.c
+--- a/src/core/connection.c
++++ b/src/core/connection.c
+@@ -304,7 +304,35 @@
+     return Status;
+ }
+ 
++#ifdef WTF_EXPERIMENTAL_ICE
++_IRQL_requires_max_(PASSIVE_LEVEL)
++static void
++QuicWtfIceMigrationComplete(QUIC_CONNECTION* Connection, QUIC_STATUS Status)
++{
++    QUIC_CONNECTION_EVENT Event;
++    Event.Type = QUIC_CONNECTION_EVENT_WTF_ICE_MIGRATION_COMPLETE;
++    Event.WTF_ICE_MIGRATION_COMPLETE.Status = Status;
++    (void)QuicConnIndicateEvent(Connection, &Event);
++}
++
++#endif
+ _IRQL_requires_max_(DISPATCH_LEVEL)
++#ifdef WTF_EXPERIMENTAL_ICE
++static void
++QuicWtfIceReleaseProbe(QUIC_CONNECTION* Connection)
++{
++    QUIC_BINDING* Binding = Connection->WtfIcePendingBinding;
++    if (!Binding) {
++        return;
++    }
++    CxPlatDispatchRwLockAcquireExclusive(&Binding->RwLock, PrevIrql);
++    Binding->WtfIceProbeOrigin = NULL;
++    CxPlatDispatchRwLockReleaseExclusive(&Binding->RwLock, PrevIrql);
++    Connection->WtfIcePendingBinding = NULL;
++    QuicLibraryReleaseBinding(Binding);
++}
++
++#endif
+ void
+ QuicConnFree(
+     _In_ __drv_freesMem(Mem) QUIC_CONNECTION* Connection
+@@ -323,6 +351,13 @@
+     }
+     CXPLAT_TEL_ASSERT(Connection->SourceCids.Next == NULL);
+     CXPLAT_TEL_ASSERT(CxPlatListIsEmpty(&Connection->Streams.ClosedStreams));
++#ifdef WTF_EXPERIMENTAL_ICE
++    QuicWtfIceReleaseProbe(Connection);
++    if (Connection->WtfIcePath.Binding != NULL) {
++        QuicLibraryReleaseBinding(Connection->WtfIcePath.Binding);
++        Connection->WtfIcePath.Binding = NULL;
++    }
++#endif
+     QuicRangeUninitialize(&Connection->DecodedAckRanges);
+     QuicCryptoUninitialize(&Connection->Crypto);
+     QuicLossDetectionUninitialize(&Connection->LossDetection);
+@@ -1950,10 +1985,20 @@
+     //
+     // Get the binding for the current local & remote addresses.
+     //
++#ifdef WTF_EXPERIMENTAL_ICE
++    if (Connection->WtfIcePath.Binding) {
++        Path->Binding = Connection->WtfIcePath.Binding;
++        Connection->WtfIcePath.Binding = NULL; // The initial path owns the reference.
++        Status = QUIC_STATUS_SUCCESS;
++    } else {
++        Status = QuicLibraryGetBinding(&UdpConfig, &Path->Binding);
++    }
++#else
+     Status =
+         QuicLibraryGetBinding(
+             &UdpConfig,
+             &Path->Binding);
++#endif
+     if (QUIC_FAILED(Status)) {
+         goto Exit;
+     }
+@@ -1996,7 +2041,15 @@
+     }
+ 
+     Connection->State.LocalAddressSet = TRUE;
++#ifdef WTF_EXPERIMENTAL_ICE
++    if (Connection->WtfIceEnabled) {
++        Path->Route.LocalAddress = Connection->WtfIcePath.Local;
++    } else {
++        QuicBindingGetLocalAddress(Path->Binding, &Path->Route.LocalAddress);
++    }
++#else
+     QuicBindingGetLocalAddress(Path->Binding, &Path->Route.LocalAddress);
++#endif
+     QuicTraceEvent(
+         ConnLocalAddrAdded,
+         "[conn][%p] New Local IP: %!ADDR!",
+@@ -5309,6 +5362,9 @@
+                 QUIC_PATH* TempPath = &Connection->Paths[i];
+                 if (!TempPath->IsPeerValidated &&
+                     TempPath->PathValidationStartTime != 0 &&
++#ifdef WTF_EXPERIMENTAL_ICE
++                    (!Connection->Paths[0].Binding->WtfIceEnabled || TempPath == Path) &&
++#endif
+                     !memcmp(Frame.Data, TempPath->Challenge, sizeof(Frame.Data))) {
+                     QuicPerfCounterIncrement(
+                         Connection->Partition, QUIC_PERF_COUNTER_PATH_VALIDATED);
+@@ -5681,6 +5737,39 @@
+         } else {
+             (*Path)->InitiatedCidUpdate = FALSE;
+         }
++#ifdef WTF_EXPERIMENTAL_ICE
++    }
++
++    // The app prepared this path before the first packet. Wait for its
++    // PATH_RESPONSE before moving the connection or sending application data.
++    if (Connection->WtfIcePendingBinding && (*Path)->ID == Connection->WtfIceProbePathId) {
++        if ((*Path)->IsPeerValidated) {
++            uint8_t OldIndex = (uint8_t)(*Path - Connection->Paths);
++            QUIC_BINDING* OldBinding = Connection->Paths[0].Binding;
++            QUIC_BINDING* NewBinding = Connection->WtfIcePendingBinding;
++
++            CxPlatDispatchRwLockAcquireExclusive(&NewBinding->RwLock, PrevIrql);
++            QuicBindingMoveSourceConnectionIDs(OldBinding, NewBinding, Connection);
++            NewBinding->WtfIceProbeOrigin = NULL;
++            CxPlatDispatchRwLockReleaseExclusive(&NewBinding->RwLock, PrevIrql);
++
++            QuicPathSetActive(Connection, *Path);
++            QuicCongestionControlReset(&Connection->CongestionControl, FALSE);
++            Connection->WtfIcePendingBinding = NULL; // The active path owns this reference.
++            for (uint8_t i = Connection->PathsCount - 1; i > 0; --i) {
++                if (i == OldIndex || Connection->Paths[i].Binding == OldBinding) {
++                    QuicPathRemove(Connection, i);
++                }
++            }
++            QuicLibraryReleaseBinding(OldBinding);
++            *Path = &Connection->Paths[0];
++
++            // First non-probing packet announces our switch to the peer.
++            QuicSendSetSendFlag(&Connection->Send, QUIC_CONN_SEND_FLAG_PING);
++            QuicWtfIceMigrationComplete(Connection, QUIC_STATUS_SUCCESS);
++        }
++        return;
++#endif
+     }
+ 
+     if (Packet->HasNonProbingFrame &&
+@@ -6457,6 +6546,12 @@
+             Connection,
+             Path->ID);
+         QuicPerfCounterIncrement(Connection->Partition, QUIC_PERF_COUNTER_PATH_FAILURE);
++#ifdef WTF_EXPERIMENTAL_ICE
++        if (Connection->WtfIcePendingBinding && Path->ID == Connection->WtfIceProbePathId) {
++            QuicWtfIceReleaseProbe(Connection);
++            QuicWtfIceMigrationComplete(Connection, QUIC_STATUS_CONNECTION_TIMEOUT);
++        }
++#endif
+         if (QuicPathRemove(Connection, i)) {
+             //
+             // Do not increase i: paths have been shifted with the removal.
+@@ -6517,6 +6612,91 @@
+     QUIC_SETTINGS_INTERNAL InternalSettings = {0};
+ 
+     switch (Param) {
++#ifdef WTF_EXPERIMENTAL_ICE
++
++    case QUIC_PARAM_CONN_WTF_ICE_MIGRATE: {
++        if (BufferLength != sizeof(QUIC_WTF_ICE_PATH) || Buffer == NULL) {
++            return QUIC_STATUS_INVALID_PARAMETER;
++        }
++        if (!Connection->State.HandshakeConfirmed || QuicConnIsServer(Connection) ||
++            Connection->State.ClosedLocally || Connection->WtfIcePendingBinding ||
++            !Connection->WtfIceEnabled || Connection->PathsCount == QUIC_MAX_PATH_COUNT) {
++            return QUIC_STATUS_INVALID_STATE;
++        }
++        const QUIC_WTF_ICE_PATH* Next = Buffer;
++        QUIC_PATH* Active = &Connection->Paths[0];
++        if (!Next->Binding || Next->Binding == Active->Binding ||
++            !QuicAddrCompare(&Next->Remote, &Active->Route.RemoteAddress) ||
++            (Connection->PeerTransportParams.Flags & QUIC_TP_FLAG_DISABLE_ACTIVE_MIGRATION)) {
++            return QUIC_STATUS_NOT_SUPPORTED;
++        }
++
++        QUIC_CID_LIST_ENTRY* Cid = QuicConnGetUnusedDestCid(Connection);
++        if (!Cid || !QuicLibraryTryAddRefBinding(Next->Binding)) {
++            return QUIC_STATUS_INVALID_STATE;
++        }
++
++        CxPlatDispatchRwLockAcquireExclusive(&Next->Binding->RwLock, PrevIrql);
++        Next->Binding->WtfIceProbeOrigin = Active->Binding;
++        CxPlatDispatchRwLockReleaseExclusive(&Next->Binding->RwLock, PrevIrql);
++        QUIC_PATH* Probe = &Connection->Paths[Connection->PathsCount++];
++        QuicPathInitialize(Connection, Probe);
++        Probe->Binding = Next->Binding;
++        Probe->Route.LocalAddress = Next->Local;
++        Probe->Route.RemoteAddress = Next->Remote;
++        Probe->Route.State = RouteResolved;
++        Probe->DestCid = Cid;
++        QUIC_CID_SET_PATH(Connection, Cid, Probe);
++        Cid->CID.UsedLocally = TRUE;
++        Probe->InitiatedCidUpdate = TRUE;
++        // The active ICE generation has validated the destination. QUIC
++        // still validates the new path and does so with a full-size probe.
++        Probe->Allowance = UINT32_MAX;
++        Probe->GotValidPacket = TRUE; // Keep this locally-created path across receive batches.
++        Probe->SendChallenge = TRUE;
++        Probe->PathValidationStartTime = CxPlatTimeUs64();
++        Connection->WtfIceProbePathId = Probe->ID;
++        Connection->WtfIcePendingBinding = Next->Binding;
++        QuicConnPathValidationTimerUpdate(Connection);
++        QuicSendSetSendFlag(&Connection->Send, QUIC_CONN_SEND_FLAG_PATH_CHALLENGE);
++        return QUIC_STATUS_SUCCESS;
++    }
++
++    case QUIC_PARAM_CONN_WTF_ICE_CANCEL:
++        if (!Connection->WtfIcePendingBinding) {
++            return QUIC_STATUS_INVALID_STATE;
++        }
++        for (uint8_t i = 1; i < Connection->PathsCount; ++i) {
++            if (Connection->Paths[i].ID == Connection->WtfIceProbePathId) {
++                QuicPathRemove(Connection, i);
++                break;
++            }
++        }
++        QuicWtfIceReleaseProbe(Connection);
++        QuicConnPathValidationTimerUpdate(Connection);
++        QuicWtfIceMigrationComplete(Connection, QUIC_STATUS_ABORTED);
++        return QUIC_STATUS_SUCCESS;
++
++    case QUIC_PARAM_CONN_WTF_ICE_PATH: {
++        if (BufferLength != sizeof(QUIC_WTF_ICE_PATH) || Buffer == NULL) {
++            return QUIC_STATUS_INVALID_PARAMETER;
++        }
++        if (QUIC_CONN_BAD_START_STATE(Connection) || QuicConnIsServer(Connection) ||
++            Connection->WtfIceEnabled) {
++            return QUIC_STATUS_INVALID_STATE;
++        }
++        const QUIC_WTF_ICE_PATH* Initial = Buffer;
++        if (!Initial->Binding || !QuicLibraryTryAddRefBinding(Initial->Binding)) {
++            return QUIC_STATUS_INVALID_STATE;
++        }
++        Connection->WtfIcePath = *Initial;
++        Connection->WtfIceEnabled = TRUE;
++        Connection->Paths[0].Route.RemoteAddress = Initial->Remote;
++        Connection->State.RemoteAddressSet = TRUE;
++        Connection->State.ShareBinding = TRUE;
++        return QUIC_STATUS_SUCCESS;
++    }
++#endif
+ 
+     case QUIC_PARAM_CONN_LOCAL_ADDRESS: {
+ 
+diff --git a/src/core/connection.h b/src/core/connection.h
+--- a/src/core/connection.h
++++ b/src/core/connection.h
+@@ -329,11 +329,22 @@
+ //        thread.
+ //
+ typedef struct QUIC_CONNECTION {
+-
++#ifdef WTF_EXPERIMENTAL_ICE
++#else
++
++#endif
+ #ifdef __cplusplus
+     struct QUIC_HANDLE _;
+ #else
+     struct QUIC_HANDLE;
++#endif
++#ifdef WTF_EXPERIMENTAL_ICE
++    QUIC_WTF_ICE_PATH WtfIcePath;
++    QUIC_WTF_ICE_BINDING WtfIcePendingBinding;
++    uint8_t WtfIceProbePathId;
++    BOOLEAN WtfIceEnabled;
++
++
+ #endif
+ 
+     //
+diff --git a/src/core/library.c b/src/core/library.c
+--- a/src/core/library.c
++++ b/src/core/library.c
+@@ -1556,6 +1556,25 @@
+     CXPLAT_DBG_ASSERT(MsQuicLib.Loaded);
+ 
+     switch (Param) {
++#ifdef WTF_EXPERIMENTAL_ICE
++    case QUIC_PARAM_GLOBAL_WTF_ICE_API: {
++        static const QUIC_WTF_ICE_API Api = {
++            QuicWtfIceBindingOpen, QuicWtfIceBindingClose,
++            QuicWtfIceBindingGetAddress, QuicWtfIceBindingSend
++        };
++        if (*BufferLength < sizeof(Api)) {
++            *BufferLength = sizeof(Api);
++            return QUIC_STATUS_BUFFER_TOO_SMALL;
++        }
++        if (!Buffer) {
++            return QUIC_STATUS_INVALID_PARAMETER;
++        }
++        CxPlatCopyMemory(Buffer, &Api, sizeof(Api));
++        *BufferLength = sizeof(Api);
++        return QUIC_STATUS_SUCCESS;
++    }
++
++#endif
+     case QUIC_PARAM_GLOBAL_RETRY_MEMORY_PERCENT:
+ 
+         if (*BufferLength < sizeof(MsQuicLib.Settings.RetryMemoryLimit)) {
+@@ -2402,6 +2421,9 @@
+     const BOOLEAN PortUnspecified =
+         UdpConfig->LocalAddress == NULL || QuicAddrGetPort(UdpConfig->LocalAddress) == 0;
+     const BOOLEAN ShareBinding = !!(UdpConfig->Flags & CXPLAT_SOCKET_FLAG_SHARE);
++#ifdef WTF_EXPERIMENTAL_ICE
++    const BOOLEAN IceBinding = !!(UdpConfig->Flags & CXPLAT_SOCKET_FLAG_WTF_ICE);
++#endif
+     const BOOLEAN ServerOwned = !!(UdpConfig->Flags & CXPLAT_SOCKET_SERVER_OWNED);
+     const BOOLEAN Partitioned = !!(UdpConfig->Flags & CXPLAT_SOCKET_FLAG_PARTITIONED);
+     const BOOLEAN EnableQtip = !!(UdpConfig->Flags & CXPLAT_SOCKET_FLAG_QTIP);
+@@ -2438,7 +2460,11 @@
+     Binding =
+         QuicLibraryLookupBinding(UdpConfig);
+     if (Binding != NULL) {
++#ifdef WTF_EXPERIMENTAL_ICE
++        if (!ShareBinding || IceBinding || Binding->Exclusive || Binding->WtfIceEnabled ||
++#else
+         if (!ShareBinding || Binding->Exclusive ||
++#endif
+             (ServerOwned != Binding->ServerOwned) ||
+             (Partitioned != Binding->Partitioned) ||
+             (Partitioned && UdpConfig->PartitionIndex != Binding->PartitionIndex) ||
+@@ -2541,7 +2567,11 @@
+     }
+ 
+     if (Binding != NULL) {
++#ifdef WTF_EXPERIMENTAL_ICE
++        if (!PortUnspecified && !IceBinding && !Binding->Exclusive && !Binding->WtfIceEnabled) {
++#else
+         if (!PortUnspecified && !Binding->Exclusive) {
++#endif
+             //
+             // Another thread got the binding first, but it's not exclusive,
+             // and it's not what should be a new ephemeral port.
+@@ -2593,7 +2623,11 @@
+             Status = QUIC_STATUS_INTERNAL_ERROR;
+ #endif // QUIC_SHARED_EPHEMERAL_WORKAROUND
+ 
++#ifdef WTF_EXPERIMENTAL_ICE
++        } else if (IceBinding || Binding->Exclusive || Binding->WtfIceEnabled) {
++#else
+         } else if (Binding->Exclusive) {
++#endif
+             QuicTraceEvent(
+                 BindingError,
+                 "[bind][%p] ERROR, %s.",
+diff --git a/src/core/listener.c b/src/core/listener.c
+--- a/src/core/listener.c
++++ b/src/core/listener.c
+@@ -358,10 +358,24 @@
+     }
+ 
+     CXPLAT_TEL_ASSERT(Listener->Binding == NULL);
++#ifdef WTF_EXPERIMENTAL_ICE
++    if (Listener->WtfIceBinding) {
++        QUIC_BINDING* Binding = Listener->WtfIceBinding;
++        if (QuicLibraryTryAddRefBinding(Binding)) {
++            Listener->Binding = Binding;
++            Status = QUIC_STATUS_SUCCESS;
++        } else {
++            Status = QUIC_STATUS_INVALID_STATE;
++        }
++    } else {
++        Status = QuicLibraryGetBinding(&UdpConfig, &Listener->Binding);
++    }
++#else
+     Status =
+         QuicLibraryGetBinding(
+             &UdpConfig,
+             &Listener->Binding);
++#endif
+     if (QUIC_FAILED(Status)) {
+         QuicTraceEvent(
+             ListenerErrorStatus,
+@@ -862,6 +876,19 @@
+         const void* Buffer
+     )
+ {
++#ifdef WTF_EXPERIMENTAL_ICE
++    if (Param == QUIC_PARAM_LISTENER_WTF_ICE_BINDING) {
++        if (BufferLength != sizeof(QUIC_WTF_ICE_BINDING) || Buffer == NULL) {
++            return QUIC_STATUS_INVALID_PARAMETER;
++        }
++        if (!Listener->Stopped) {
++            return QUIC_STATUS_INVALID_STATE;
++        }
++        Listener->WtfIceBinding = *(const QUIC_WTF_ICE_BINDING*)Buffer;
++        return QUIC_STATUS_SUCCESS;
++    }
++
++#endif
+     if (Param == QUIC_PARAM_LISTENER_CIBIR_ID) {
+         if (BufferLength > QUIC_MAX_CIBIR_LENGTH + 1) {
+             return QUIC_STATUS_INVALID_PARAMETER;
+@@ -948,7 +975,10 @@
+     QUIC_STATUS Status;
+ 
+     switch (Param) {
+-
++#ifdef WTF_EXPERIMENTAL_ICE
++#else
++
++#endif
+     case QUIC_PARAM_LISTENER_LOCAL_ADDRESS:
+ 
+         if (*BufferLength < sizeof(QUIC_ADDR)) {
+diff --git a/src/core/listener.h b/src/core/listener.h
+--- a/src/core/listener.h
++++ b/src/core/listener.h
+@@ -9,12 +9,19 @@
+ // Represents the Listener specific state.
+ //
+ typedef struct QUIC_LISTENER {
+-
++#ifdef WTF_EXPERIMENTAL_ICE
++#else
++
++#endif
+ #ifdef __cplusplus
+     struct QUIC_HANDLE _;
+ #else
+     struct QUIC_HANDLE;
+ #endif
++#ifdef WTF_EXPERIMENTAL_ICE
++    QUIC_WTF_ICE_BINDING WtfIceBinding;
++
++#endif
+ 
+     //
+     // Indicates the listener is listening on a wildcard address (v4/v6/both).
+diff --git a/src/core/path.c b/src/core/path.c
+--- a/src/core/path.c
++++ b/src/core/path.c
+@@ -263,6 +263,14 @@
+         return &Connection->Paths[i];
+     }
+ 
++#ifdef WTF_EXPERIMENTAL_ICE
++    // ICE clients only accept the active path and their explicit probe.
++    // Already queued packets from a retired binding cannot reopen it.
++    if (Connection->WtfIceEnabled && !QuicConnIsServer(Connection)) {
++        return NULL;
++    }
++
++#endif
+     if (Connection->PathsCount == QUIC_MAX_PATH_COUNT) {
+         //
+         // See if any old paths share the same remote address, and is just a rebind.
+diff --git a/src/core/send.c b/src/core/send.c
+--- a/src/core/send.c
++++ b/src/core/send.c
+@@ -615,6 +615,11 @@
+         uint8_t i;
+         for (i = 0; i < Connection->PathsCount; ++i) {
+             QUIC_PATH* TempPath = &Connection->Paths[i];
++#ifdef WTF_EXPERIMENTAL_ICE
++            if (Connection->Paths[0].Binding->WtfIceEnabled && !TempPath->IsActive) {
++                continue; // Sent separately on the path that received the challenge.
++            }
++#endif
+             if (!TempPath->SendResponse) {
+                 continue;
+             }
+@@ -1107,6 +1112,43 @@
+ // This function sends a path challenge frame out on all paths that currently
+ // need one sent.
+ //
++#ifdef WTF_EXPERIMENTAL_ICE
++// RFC 9000 section 8.2.2 requires replying on the challenged path.
++static void
++QuicWtfIceSendPathResponses(QUIC_CONNECTION* Connection)
++{
++    for (uint8_t i = 1; i < Connection->PathsCount; ++i) {
++        QUIC_PATH* Path = &Connection->Paths[i];
++        if (!Path->SendResponse || !Path->DestCid ||
++            Path->Allowance < QUIC_MIN_SEND_ALLOWANCE || !CxPlatIsRouteReady(Connection, Path)) {
++            continue;
++        }
++
++        QUIC_PACKET_BUILDER Builder = {0};
++        if (!QuicPacketBuilderInitialize(&Builder, Connection, Path)) {
++            continue;
++        }
++        if (QuicPacketBuilderPrepareForControlFrames(&Builder, FALSE, QUIC_CONN_SEND_FLAG_PATH_RESPONSE)) {
++            Builder.MinimumDatagramLength =
++                (uint16_t)CXPLAT_MIN(1200, Builder.Datagram->Length);
++            QUIC_PATH_RESPONSE_EX Frame;
++            CxPlatCopyMemory(Frame.Data, Path->Response, sizeof(Frame.Data));
++            if (QuicPathChallengeFrameEncode(
++                    QUIC_FRAME_PATH_RESPONSE, &Frame, &Builder.DatagramLength,
++                    (uint16_t)Builder.Datagram->Length - Builder.EncryptionOverhead,
++                    Builder.Datagram->Buffer)) {
++                CxPlatCopyMemory(Builder.Metadata->Frames[0].PATH_RESPONSE.Data,
++                    Frame.Data, sizeof(Frame.Data));
++                QuicPacketBuilderAddFrame(&Builder, QUIC_FRAME_PATH_RESPONSE, TRUE);
++                Path->SendResponse = FALSE;
++            }
++            QuicPacketBuilderFinalize(&Builder, TRUE);
++        }
++        QuicPacketBuilderCleanup(&Builder);
++    }
++}
++
++#endif
+ _IRQL_requires_max_(PASSIVE_LEVEL)
+ void
+ QuicSendPathChallenges(
+@@ -1259,6 +1301,12 @@
+     // Send path challenges.
+     // `QuicSendPathChallenges` might re-queue a path challenge immediately.
+     //
++#ifdef WTF_EXPERIMENTAL_ICE
++    if (Path->Binding && Path->Binding->WtfIceEnabled &&
++        (Send->SendFlags & QUIC_CONN_SEND_FLAG_PATH_RESPONSE)) {
++        QuicWtfIceSendPathResponses(Connection);
++    }
++#endif
+     if (Send->SendFlags & QUIC_CONN_SEND_FLAG_PATH_CHALLENGE) {
+         Send->SendFlags &= ~QUIC_CONN_SEND_FLAG_PATH_CHALLENGE;
+         QuicSendPathChallenges(Send);
+diff --git a/src/inc/msquic.h b/src/inc/msquic.h
+--- a/src/inc/msquic.h
++++ b/src/inc/msquic.h
+@@ -1045,6 +1045,35 @@
+ // Parameters for Connection.
+ //
+ #define QUIC_PARAM_CONN_QUIC_VERSION                    0x05000000  // uint32_t
++#ifdef WTF_EXPERIMENTAL_ICE
++/* Private extension used by libwtf's experimental ICE build. */
++#define QUIC_PARAM_GLOBAL_WTF_ICE_API          0x0100f101
++#define QUIC_PARAM_LISTENER_WTF_ICE_BINDING    0x0400f101
++#define QUIC_PARAM_CONN_WTF_ICE_PATH           0x0500f101
++#define QUIC_PARAM_CONN_WTF_ICE_MIGRATE        0x0500f102
++#define QUIC_PARAM_CONN_WTF_ICE_CANCEL         0x0500f104
++
++typedef struct QUIC_BINDING* QUIC_WTF_ICE_BINDING;
++typedef BOOLEAN (QUIC_API *QUIC_WTF_ICE_RECEIVE)(
++    void* Context, const QUIC_ADDR* Local, const QUIC_ADDR* Remote,
++    const uint8_t* Payload, uint16_t Length, BOOLEAN IsStun);
++
++typedef struct QUIC_WTF_ICE_PATH {
++    QUIC_WTF_ICE_BINDING Binding;
++    QUIC_ADDR Local;
++    QUIC_ADDR Remote;
++} QUIC_WTF_ICE_PATH;
++
++typedef struct QUIC_WTF_ICE_API {
++    QUIC_STATUS (QUIC_API *Open)(const QUIC_ADDR*, BOOLEAN, QUIC_WTF_ICE_RECEIVE,
++                                void*, QUIC_WTF_ICE_BINDING*);
++    void (QUIC_API *Close)(QUIC_WTF_ICE_BINDING);
++    void (QUIC_API *GetAddress)(QUIC_WTF_ICE_BINDING, QUIC_ADDR*);
++    QUIC_STATUS (QUIC_API *Send)(QUIC_WTF_ICE_BINDING, const QUIC_ADDR*, const QUIC_ADDR*,
++                                const uint8_t*, uint16_t);
++} QUIC_WTF_ICE_API;
++
++#endif
+ #define QUIC_PARAM_CONN_LOCAL_ADDRESS                   0x05000001  // QUIC_ADDR
+ #define QUIC_PARAM_CONN_REMOTE_ADDRESS                  0x05000002  // QUIC_ADDR
+ #define QUIC_PARAM_CONN_IDEAL_PROCESSOR                 0x05000003  // uint16_t
+@@ -1374,6 +1403,9 @@
+     QUIC_CONNECTION_EVENT_ONE_WAY_DELAY_NEGOTIATED          = 17,   // Only indicated if QUIC_SETTINGS.OneWayDelayEnabled is TRUE.
+     QUIC_CONNECTION_EVENT_NETWORK_STATISTICS                = 18,   // Only indicated if QUIC_SETTINGS.EnableNetStatsEvent is TRUE.
+ #endif
++#ifdef WTF_EXPERIMENTAL_ICE
++    QUIC_CONNECTION_EVENT_WTF_ICE_MIGRATION_COMPLETE      = 0xf100,
++#endif
+ } QUIC_CONNECTION_EVENT_TYPE;
+ 
+ typedef struct QUIC_CONNECTION_EVENT {
+@@ -1447,6 +1479,11 @@
+             QUIC_STATUS DeferredStatus;         // Most severe error status (only valid with QUIC_CREDENTIAL_FLAG_DEFER_CERTIFICATE_VALIDATION)
+             QUIC_CERTIFICATE_CHAIN* Chain;      // Peer certificate chain (platform specific). Valid only during QUIC_CONNECTION_EVENT_PEER_CERTIFICATE_RECEIVED callback.
+         } PEER_CERTIFICATE_RECEIVED;
++#ifdef WTF_EXPERIMENTAL_ICE
++        struct {
++            QUIC_STATUS Status;
++        } WTF_ICE_MIGRATION_COMPLETE;
++#endif
+ #ifdef QUIC_API_ENABLE_PREVIEW_FEATURES
+         struct {
+             BOOLEAN IsNegotiated;
+diff --git a/src/inc/quic_datapath.h b/src/inc/quic_datapath.h
+--- a/src/inc/quic_datapath.h
++++ b/src/inc/quic_datapath.h
+@@ -448,6 +448,9 @@
+     CXPLAT_SOCKET_FLAG_XDP          = 0x00000008, // Socket will use XDP
+     CXPLAT_SOCKET_FLAG_QTIP         = 0x00000010, // Socket will use QTIP
+     CXPLAT_SOCKET_FLAG_PARTITIONED  = 0x00000020, // Socket is partitioned
++#ifdef WTF_EXPERIMENTAL_ICE
++    CXPLAT_SOCKET_FLAG_WTF_ICE      = 0x00000040, // Dedicated to an ICE binding
++#endif
+ } CXPLAT_SOCKET_FLAGS;
+ 
+ DEFINE_ENUM_FLAG_OPERATORS(CXPLAT_SOCKET_FLAGS)

@@ -15,11 +15,16 @@ extern "C" {
 void wtf_log_internal(wtf_context* ctx, wtf_log_level_t level, const char* component,
                       const char* file, int line, const char* format, ...);
 
+static inline bool wtf_log_is_enabled(const wtf_context* ctx, wtf_log_level_t level)
+{
+    return ctx && ctx->log_callback
+        && level >= atomic_load_explicit(&ctx->log_level, memory_order_relaxed);
+}
+
     #define WTF_LOG(ctx, level, component, ...)                                                    \
         do {                                                                                       \
             wtf_context* wtf_log_ctx_ = (ctx);                                                     \
-            if (wtf_log_ctx_ && wtf_log_ctx_->log_callback                                         \
-                && (level) >= wtf_log_ctx_->log_level) {                                           \
+            if (wtf_log_is_enabled(wtf_log_ctx_, level)) {                                         \
                 wtf_log_internal(wtf_log_ctx_, level, component, __FILE__, __LINE__, __VA_ARGS__); \
             }                                                                                      \
         } while (0)
