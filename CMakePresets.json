@@ -1,0 +1,74 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "default",
+      "displayName": "Development build",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "WTF_BUILD_SAMPLES": true,
+        "WTF_BUILD_TESTS": true,
+        "WTF_EXPERIMENTAL_ICE": false
+      }
+    },
+    {
+      "name": "ice",
+      "displayName": "Development build with experimental ICE",
+      "inherits": "default",
+      "cacheVariables": {
+        "WTF_QUIC_BACKEND": "msquic",
+        "WTF_USE_EXTERNAL_MSQUIC": false,
+        "WTF_EXPERIMENTAL_ICE": true
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "default",
+      "configurePreset": "default"
+    },
+    {
+      "name": "ice",
+      "configurePreset": "ice"
+    },
+    {
+      "name": "ice-echo",
+      "configurePreset": "ice",
+      "targets": ["wtf_ice_echo"]
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "default",
+      "configurePreset": "default",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "ice",
+      "inherits": "default",
+      "configurePreset": "ice",
+      "filter": {
+        "include": {
+          "label": "^ice(-spec)?$"
+        }
+      }
+    },
+    {
+      "name": "ice-spec",
+      "inherits": "ice",
+      "filter": {
+        "include": {
+          "label": "^ice-spec$"
+        }
+      }
+    }
+  ]
+}

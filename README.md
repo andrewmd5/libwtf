@@ -17,16 +17,19 @@ HTTP/3 datagrams.
 
 ## Build
 
+The presets require CMake 3.21 or later and use `build/`.
+
 ```sh
 git clone --recurse-submodules https://github.com/andrewmd5/libwtf.git
 cd libwtf
-make
+cmake --preset default
+cmake --build --preset default
 ```
 
 ## Test
 
 ```sh
-make test
+ctest --preset default
 make report
 ```
 
@@ -46,6 +49,9 @@ responses should apply similar limits and backpressure.
 ## API
 
 See [include/wtf.h](include/wtf.h).
+
+Enable `WTF_EXPERIMENTAL_ICE` with bundled MsQuic to
+[connect WebTransport peers over ICE](docs/ice.md).
 
 ## C++
 

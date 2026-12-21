@@ -1444,8 +1444,10 @@ wtf_result_t wtf_session_get_peer_address(wtf_session_t* session, void* address_
     }
 
     if (address_buffer) {
+        mtx_lock(&sess->connection->transport_mutex);
         memcpy(address_buffer, &sess->connection->peer_address,
                sizeof(sess->connection->peer_address));
+        mtx_unlock(&sess->connection->transport_mutex);
     }
     *buffer_size = sizeof(sess->connection->peer_address);
 
