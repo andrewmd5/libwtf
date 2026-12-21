@@ -14,3 +14,18 @@ wtf::Result<wtf::Client> CreateCppHeaderClient(
         std::move(handlers)
     );
 }
+
+#ifdef WTF_EXPERIMENTAL_ICE
+wtf::Result<wtf::Ice> CreateCppHeaderIce(
+    const wtf::Context& context,
+    wtf::IceHandlers handlers
+) {
+    return wtf::Ice::Create(
+        context,
+        {
+            .role = wtf::IceRole::kControlling,
+        },
+        std::move(handlers)
+    );
+}
+#endif
