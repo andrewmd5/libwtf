@@ -1,5 +1,5 @@
 diff --git a/src/core/binding.c b/src/core/binding.c
-index 0c6f10182..fd110a35e 100644
+index 0c6f10182..898c96e55 100644
 --- a/src/core/binding.c
 +++ b/src/core/binding.c
 @@ -61,6 +61,16 @@ QuicBindingInitialize(
@@ -37,34 +37,52 @@ index 0c6f10182..fd110a35e 100644
      if (Connection == NULL) {
  
          //
-@@ -1701,6 +1722,26 @@ QuicBindingReceive(
-         //
-         DatagramChain = Datagram->Next;
-         Datagram->Next = NULL;
+@@ -1692,6 +1713,44 @@ QuicBindingReceive(
+     const uint64_t PartitionShifted = ((uint64_t)Partition->Index + 1) << 40;
+ 
+     CXPLAT_RECV_DATA* Datagram;
 +#ifdef WTF_EXPERIMENTAL_ICE
++    if (Binding->WtfIceEnabled) {
++        CXPLAT_RECV_DATA* FilteredChain = NULL;
++        CXPLAT_RECV_DATA** FilteredChainTail = &FilteredChain;
++        CxPlatDispatchRwLockAcquireShared(&Binding->RwLock, PrevIrql);
++        QUIC_WTF_ICE_RECEIVE IceReceive = Binding->WtfIceReceive;
++        void* IceContext = Binding->WtfIceContext;
++        while ((Datagram = DatagramChain) != NULL) {
++            DatagramChain = Datagram->Next;
++            Datagram->Next = NULL;
 +
-+        if (Binding->WtfIceEnabled) {
-+            const uint8_t* Bytes = Datagram->Buffer;
-+            BOOLEAN IsStun =
-+                Datagram->BufferLength >= 20 && !(Bytes[0] & 0xc0) &&
-+                Bytes[4] == 0x21 && Bytes[5] == 0x12 && Bytes[6] == 0xa4 && Bytes[7] == 0x42 &&
-+                (((uint16_t)Bytes[2] << 8) | Bytes[3]) + 20 == Datagram->BufferLength;
-+            CxPlatDispatchRwLockAcquireShared(&Binding->RwLock, PrevIrql);
-+            BOOLEAN Deliver = Binding->WtfIceReceive &&
-+                Binding->WtfIceReceive(Binding->WtfIceContext, &Datagram->Route->LocalAddress,
-+                    &Datagram->Route->RemoteAddress, Bytes, Datagram->BufferLength, IsStun);
-+            CxPlatDispatchRwLockReleaseShared(&Binding->RwLock, PrevIrql);
-+            if (IsStun || !Deliver) {
++            BOOLEAN Keep = FALSE;
++            if (IceReceive != NULL) {
++                const uint8_t* Bytes = Datagram->Buffer;
++                BOOLEAN IsStun =
++                    Datagram->BufferLength >= 20 && !(Bytes[0] & 0xc0) &&
++                    Bytes[4] == 0x21 && Bytes[5] == 0x12 && Bytes[6] == 0xa4 && Bytes[7] == 0x42 &&
++                    (((uint16_t)Bytes[2] << 8) | Bytes[3]) + 20 == Datagram->BufferLength;
++                BOOLEAN Deliver =
++                    IceReceive(IceContext, &Datagram->Route->LocalAddress,
++                        &Datagram->Route->RemoteAddress, Bytes, Datagram->BufferLength, IsStun);
++                Keep = !IsStun && Deliver;
++            }
++            if (Keep) {
++                *FilteredChainTail = Datagram;
++                FilteredChainTail = &Datagram->Next;
++            } else {
++                TotalChainLength++;
++                TotalDatagramBytes += Datagram->BufferLength;
 +                *ReleaseChainTail = Datagram;
 +                ReleaseChainTail = &Datagram->Next;
-+                continue;
 +            }
 +        }
++        CxPlatDispatchRwLockReleaseShared(&Binding->RwLock, PrevIrql);
++        DatagramChain = FilteredChain;
++    }
 +#endif
- 
-         QUIC_RX_PACKET* Packet = (QUIC_RX_PACKET*)Datagram;
-         Packet->PacketId =
-@@ -1911,3 +1952,65 @@ QuicBindingHandleDosModeStateChange(
++
+     while ((Datagram = DatagramChain) != NULL) {
+         TotalChainLength++;
+         TotalDatagramBytes += Datagram->BufferLength;
+@@ -1911,3 +1970,65 @@ QuicBindingHandleDosModeStateChange(
      }
      CxPlatDispatchRwLockReleaseShared(&Binding->RwLock, PrevIrql);
  }

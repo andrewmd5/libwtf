@@ -17,17 +17,17 @@
 #include "log.h"
 #include "utils.h"
 
-#ifdef _WIN32
-    #include <iphlpapi.h>
-#else
+#ifndef _WIN32
     #include <arpa/inet.h>
-    #include <ifaddrs.h>
-    #include <net/if.h>
-    #include <unistd.h>
 #endif
 
 #define WTF_ICE_MAX_LOCAL_ADDRESSES 32
-#define WTF_ICE_PENDING_STUN_LIMIT 64
+#define WTF_ICE_FAST_ROUTES 2
+#define WTF_ICE_PENDING_STUN_PER_AGENT 64u
+#define WTF_ICE_PENDING_STUN_MAX 1024u
+#define WTF_ICE_STUN_BATCH_LIMIT 16u
+#define WTF_ICE_STUN_POOL_LIMIT 8u
+#define WTF_ICE_STUN_POOL_BYTES 256u
 #define WTF_ICE_PENDING_LOG_LIMIT 64
 
 typedef struct {
@@ -52,6 +52,15 @@ static inline bool ice_route_equal(ice_route_key left, ice_route_key right)
 #define HASH_FN ice_route_hash
 #define CMPR_FN ice_route_equal
 #include "verstable.h"
+
+#define NAME ice_ufrag_map
+#define KEY_TY const char*
+#define VAL_TY wtf_ice_t*
+#include "verstable.h"
+
+typedef struct {
+    atomic_uint_least64_t words[5];
+} ice_fast_route;
 
 typedef enum {
     ICE_PATH_UNATTACHED,
@@ -79,6 +88,7 @@ typedef enum {
     ICE_GATHERING_IDLE,
     ICE_GATHERING_RESOLVING_STUN,
     ICE_GATHERING_OPENING_BINDING,
+    ICE_GATHERING_ENUMERATING,
     ICE_GATHERING_CANDIDATES,
     ICE_GATHERING_COMPLETE
 } ice_gathering_state;
@@ -95,42 +105,48 @@ typedef struct wtf_ice_event {
     struct wtf_ice_event* next;
     wtf_ice_t* ice;
     ice_event_type type;
-
-    union {
-        struct {
-            wtf_ice_signal_type_t type;
-            char value[JUICE_MAX_CANDIDATE_SDP_STRING_LEN + 1];
-            wtf_ice_candidate_t candidate;
-        } signal;
-
-        struct {
-            wtf_ice_state_t state;
-            wtf_result_t result;
-            const char* diagnostic;
-        } transition;
-
-        wtf_ice_gathering_state_t gathering_state;
-        wtf_ice_gathering_error_t gathering_error;
-
-#ifdef WTF_ENABLE_LOGGING
-        struct {
-            wtf_log_level_t level;
-            const char* file;
-            int line;
-        } log;
-#endif
-    };
-#ifdef WTF_ENABLE_LOGGING
-    char log_message[];
-#endif
 } wtf_ice_event;
+
+typedef struct {
+    wtf_ice_event base;
+    wtf_ice_signal_type_t signal_type;
+    wtf_ice_candidate_t candidate;
+    char value[];
+} wtf_ice_signal_event;
+
+typedef struct {
+    wtf_ice_event base;
+    wtf_ice_state_t state;
+    wtf_result_t result;
+    const char* diagnostic;
+} wtf_ice_state_event;
+
+typedef struct {
+    wtf_ice_event base;
+    wtf_ice_gathering_state_t gathering_state;
+} wtf_ice_gathering_state_event;
+
+typedef struct {
+    wtf_ice_event base;
+    wtf_ice_gathering_error_t gathering_error;
+} wtf_ice_gathering_error_event;
+
+#ifdef WTF_ENABLE_LOGGING
+typedef struct {
+    wtf_ice_event base;
+    wtf_log_level_t level;
+    const char* file;
+    int line;
+    char message[];
+} wtf_ice_log_event;
+#endif
 
 typedef struct wtf_ice_packet {
     struct wtf_ice_packet* next;
     QUIC_ADDR local;
     QUIC_ADDR remote;
     uint32_t length;
-    uint32_t reserved;
+    uint32_t capacity;
     uint8_t bytes[];
 } wtf_ice_packet;
 
@@ -140,10 +156,12 @@ WTF_STATIC_ASSERT(offsetof(wtf_ice_packet, bytes) % 8 == 0,
 typedef struct {
     QUIC_ADDR address;
     wtf_ice_interface_preference_t preference;
+    wtf_interface_info_t interface_info;
 } ice_local_candidate;
 
 struct wtf_ice_binding {
     wtf_ice_binding* next;
+    wtf_ice_binding** prev;
     struct wtf_ice_runtime* runtime;
     wtf_server* server;
     QUIC_WTF_ICE_BINDING quic;
@@ -151,14 +169,22 @@ struct wtf_ice_binding {
     QUIC_ADDR address;
     QUIC_ADDR configured_address;
     size_t users;
+    size_t active_agents;
     wtf_ice_socket_mode_t socket_mode;
     wtf_ice_t* agents;
+    ice_ufrag_map ufrags;
+    atomic_uint route_seq;
+    atomic_size_t fast_route_count;
+    ice_fast_route fast_routes[WTF_ICE_FAST_ROUTES];
     mtx_t routes_lock;
     ice_route_map routes;
     mtx_t packets_lock;
     wtf_ice_packet* first_packet;
     wtf_ice_packet** packet_tail;
+    wtf_ice_packet* free_packets;
+    unsigned free_packet_count;
     atomic_uint packet_count;
+    atomic_uint stun_limit;
 };
 
 struct wtf_ice_runtime {
@@ -173,6 +199,7 @@ struct wtf_ice_runtime {
     atomic_uint dropped_stun;
     unsigned dropped_events;
     unsigned next_generation_id;
+    uint16_t next_port;
 #ifdef WTF_ENABLE_LOGGING
     unsigned pending_logs;
 #endif
@@ -188,7 +215,9 @@ struct wtf_ice {
     unsigned generation_id;
     struct wtf_ice_runtime* runtime;
     wtf_ice_t* next;
+    wtf_ice_t** prev;
     wtf_ice_t* binding_next;
+    wtf_ice_t** binding_prev;
     wtf_ice_config_t config;
     juice_agent_t* agent;
     wtf_server* server;
@@ -233,7 +262,8 @@ static bool ice_path_submitting(ice_path_state attachment)
 static bool ice_gathering_blocked(ice_gathering_state gathering)
 {
     return gathering == ICE_GATHERING_RESOLVING_STUN
-        || gathering == ICE_GATHERING_OPENING_BINDING;
+        || gathering == ICE_GATHERING_OPENING_BINDING
+        || gathering == ICE_GATHERING_ENUMERATING;
 }
 
 static bool ice_session_is_active(wtf_session* session)
@@ -358,15 +388,17 @@ void juice_log_write(juice_log_level_t level, const char* file, int line, const 
     if (length >= sizeof(message)) {
         length = sizeof(message) - 1;
     }
-    wtf_ice_event* event = malloc(sizeof(*event) + length + 1);
+    wtf_ice_log_event* event = malloc(sizeof(*event) + length + 1);
     if (!event) {
         return;
     }
-    *event = (wtf_ice_event) {.type = ICE_EVENT_LOG,
-                              .log = {.level = ice_log_levels[level], .file = file, .line = line}};
-    memcpy(event->log_message, message, length + 1);
+    *event = (wtf_ice_log_event) {.base = {.type = ICE_EVENT_LOG},
+                                  .level = ice_log_levels[level],
+                                  .file = file,
+                                  .line = line};
+    memcpy(event->message, message, length + 1);
     ++ice_log_runtime->pending_logs;
-    ice_enqueue(ice_log_runtime, NULL, event);
+    ice_enqueue(ice_log_runtime, NULL, &event->base);
 #else
     (void)level;
     (void)file;
@@ -438,24 +470,26 @@ static wtf_ice_role_t ice_role(const wtf_ice_t* ice)
 static wtf_result_t ice_emit_signal(wtf_ice_t* ice, wtf_ice_signal_type_t type, const char* value,
                                     const juice_external_candidate_t* candidate)
 {
-    wtf_ice_event* event = calloc(1, sizeof(*event));
+    size_t length = 0;
+    if (value) {
+        length = strnlen(value, JUICE_MAX_CANDIDATE_SDP_STRING_LEN + 1);
+        if (length > JUICE_MAX_CANDIDATE_SDP_STRING_LEN) {
+            return WTF_ERROR_BUFFER_TOO_SMALL;
+        }
+    }
+    wtf_ice_signal_event* event = calloc(1, sizeof(*event) + length + 1);
     if (!event) {
         return WTF_ERROR_OUT_OF_MEMORY;
     }
-    event->type = ICE_EVENT_SIGNAL;
-    event->signal.type = type;
+    event->base.type = ICE_EVENT_SIGNAL;
+    event->signal_type = type;
     if (candidate) {
-        event->signal.candidate = ice_candidate(candidate);
+        event->candidate = ice_candidate(candidate);
     }
     if (value) {
-        size_t length = strnlen(value, sizeof(event->signal.value));
-        if (length == sizeof(event->signal.value)) {
-            free(event);
-            return WTF_ERROR_BUFFER_TOO_SMALL;
-        }
-        memcpy(event->signal.value, value, length + 1);
+        memcpy(event->value, value, length + 1);
     }
-    ice_enqueue(ice->runtime, ice, event);
+    ice_enqueue(ice->runtime, ice, &event->base);
     return WTF_SUCCESS;
 }
 
@@ -471,17 +505,17 @@ static void ice_set_state(wtf_ice_t* ice, wtf_ice_state_t state, wtf_result_t re
     } else if (!ice->config.on_state) {
         return;
     }
-    wtf_ice_event* event = calloc(1, sizeof(*event));
+    wtf_ice_state_event* event = calloc(1, sizeof(*event));
     if (!event) {
         ++ice->runtime->dropped_events;
         ice_wake(ice->runtime);
         return;
     }
-    event->type = ICE_EVENT_STATE;
-    event->transition.state = state;
-    event->transition.result = result;
-    event->transition.diagnostic = diagnostic;
-    ice_enqueue(ice->runtime, ice, event);
+    event->base.type = ICE_EVENT_STATE;
+    event->state = state;
+    event->result = result;
+    event->diagnostic = diagnostic;
+    ice_enqueue(ice->runtime, ice, &event->base);
 }
 
 static void ice_emit_gathering_state(wtf_ice_t* ice, wtf_ice_gathering_state_t state)
@@ -489,15 +523,15 @@ static void ice_emit_gathering_state(wtf_ice_t* ice, wtf_ice_gathering_state_t s
     if (!ice->config.on_gathering_state) {
         return;
     }
-    wtf_ice_event* event = calloc(1, sizeof(*event));
+    wtf_ice_gathering_state_event* event = calloc(1, sizeof(*event));
     if (!event) {
         ++ice->runtime->dropped_events;
         ice_wake(ice->runtime);
         return;
     }
-    event->type = ICE_EVENT_GATHERING_STATE;
+    event->base.type = ICE_EVENT_GATHERING_STATE;
     event->gathering_state = state;
-    ice_enqueue(ice->runtime, ice, event);
+    ice_enqueue(ice->runtime, ice, &event->base);
 }
 
 static void ice_finish_gathering(wtf_ice_t* ice)
@@ -523,25 +557,26 @@ static void ice_emit_gathering_error(wtf_ice_t* ice, const wtf_ice_gathering_err
     if (!ice->config.on_gathering_error) {
         return;
     }
-    wtf_ice_event* event = calloc(1, sizeof(*event));
+    wtf_ice_gathering_error_event* event = calloc(1, sizeof(*event));
     if (!event) {
         ++ice->runtime->dropped_events;
         ice_wake(ice->runtime);
         return;
     }
-    event->type = ICE_EVENT_GATHERING_ERROR;
+    event->base.type = ICE_EVENT_GATHERING_ERROR;
     event->gathering_error = *error;
-    ice_enqueue(ice->runtime, ice, event);
+    ice_enqueue(ice->runtime, ice, &event->base);
 }
 
 static void ice_deliver(struct wtf_ice_runtime* runtime, wtf_ice_event* event)
 {
 #ifdef WTF_ENABLE_LOGGING
     if (event->type == ICE_EVENT_LOG) {
+        wtf_ice_log_event* log_event = (wtf_ice_log_event*)event;
         wtf_context* context = runtime->context;
-        if (wtf_log_is_enabled(context, event->log.level)) {
-            context->log_callback(event->log.level, "ice", event->log.file, event->log.line,
-                                  event->log_message, context->log_user_context);
+        if (wtf_log_is_enabled(context, log_event->level)) {
+            context->log_callback(log_event->level, "ice", log_event->file, log_event->line,
+                                  log_event->message, context->log_user_context);
         }
         free(event);
         return;
@@ -551,26 +586,29 @@ static void ice_deliver(struct wtf_ice_runtime* runtime, wtf_ice_event* event)
 #endif
     wtf_ice_t* ice = event->ice;
     if (event->type == ICE_EVENT_SIGNAL) {
-        wtf_ice_signal_t signal = {.type = event->signal.type, .ufrag = ice->local_ufrag};
+        wtf_ice_signal_event* sig_event = (wtf_ice_signal_event*)event;
+        wtf_ice_signal_t signal = {.type = sig_event->signal_type, .ufrag = ice->local_ufrag};
         if (signal.type == WTF_ICE_DESCRIPTION) {
             signal.password = ice->local_password;
         } else if (signal.type == WTF_ICE_CANDIDATE) {
-            signal.candidate = event->signal.value;
-            signal.candidate_info = &event->signal.candidate;
+            signal.candidate = sig_event->value;
+            signal.candidate_info = &sig_event->candidate;
         }
         ice->config.on_signal(ice, &signal, ice->config.user_context);
     } else if (event->type == ICE_EVENT_GATHERING_STATE) {
-        ice->config.on_gathering_state(ice, event->gathering_state, ice->config.user_context);
+        wtf_ice_gathering_state_event* state_event = (wtf_ice_gathering_state_event*)event;
+        ice->config.on_gathering_state(ice, state_event->gathering_state, ice->config.user_context);
     } else if (event->type == ICE_EVENT_GATHERING_ERROR) {
-        ice->config.on_gathering_error(ice, &event->gathering_error, ice->config.user_context);
+        wtf_ice_gathering_error_event* err_event = (wtf_ice_gathering_error_event*)event;
+        ice->config.on_gathering_error(ice, &err_event->gathering_error, ice->config.user_context);
     } else if (event->type == ICE_EVENT_STATE) {
-        if (event->transition.state == WTF_ICE_FAILED) {
+        wtf_ice_state_event* state_event = (wtf_ice_state_event*)event;
+        if (state_event->state == WTF_ICE_FAILED) {
             WTF_LOG_WARN(runtime->context, "ice", "Generation %u: %s (%s)", ice->generation_id,
-                         event->transition.diagnostic,
-                         wtf_result_to_string(event->transition.result));
+                         state_event->diagnostic, wtf_result_to_string(state_event->result));
         }
         if (ice->config.on_state) {
-            ice->config.on_state(ice, event->transition.state, event->transition.result,
+            ice->config.on_state(ice, state_event->state, state_event->result,
                                  ice->config.user_context);
         }
     }
@@ -578,17 +616,128 @@ static void ice_deliver(struct wtf_ice_runtime* runtime, wtf_ice_event* event)
     free(event);
 }
 
-static QUIC_ADDR normalized_address(const QUIC_ADDR* address)
+static const QUIC_ADDR* ice_normalize_address(const QUIC_ADDR* address, QUIC_ADDR* scratch)
 {
-    QUIC_ADDR normalized = *address;
     if (QuicAddrGetFamily(address) == QUIC_ADDRESS_FAMILY_INET6
         && IN6_IS_ADDR_V4MAPPED(&address->Ipv6.sin6_addr)) {
-        memset(&normalized, 0, sizeof(normalized));
-        QuicAddrSetFamily(&normalized, QUIC_ADDRESS_FAMILY_INET);
-        normalized.Ipv4.sin_port = address->Ipv6.sin6_port;
-        memcpy(&normalized.Ipv4.sin_addr, &address->Ipv6.sin6_addr.s6_addr[12], 4);
+        memset(scratch, 0, sizeof(*scratch));
+        QuicAddrSetFamily(scratch, QUIC_ADDRESS_FAMILY_INET);
+        scratch->Ipv4.sin_port = address->Ipv6.sin6_port;
+        memcpy(&scratch->Ipv4.sin_addr, &address->Ipv6.sin6_addr.s6_addr[12], 4);
+        return scratch;
     }
-    return normalized;
+    return address;
+}
+
+static void ice_pack_addr(const QUIC_ADDR* addr, uint16_t* family_out, uint16_t* port_out,
+                          uint64_t ip_out[2])
+{
+    uint16_t family = (uint16_t)QuicAddrGetFamily(addr);
+    if (family == QUIC_ADDRESS_FAMILY_INET6 && IN6_IS_ADDR_V4MAPPED(&addr->Ipv6.sin6_addr)) {
+        uint32_t v4 = 0;
+        memcpy(&v4, &addr->Ipv6.sin6_addr.s6_addr[12], 4);
+        *family_out = (uint16_t)QUIC_ADDRESS_FAMILY_INET;
+        *port_out = addr->Ipv6.sin6_port;
+        ip_out[0] = v4;
+        ip_out[1] = 0;
+    } else if (family == QUIC_ADDRESS_FAMILY_INET) {
+        uint32_t v4 = 0;
+        memcpy(&v4, &addr->Ipv4.sin_addr, 4);
+        *family_out = family;
+        *port_out = addr->Ipv4.sin_port;
+        ip_out[0] = v4;
+        ip_out[1] = 0;
+    } else if (family == QUIC_ADDRESS_FAMILY_INET6) {
+        *family_out = family;
+        *port_out = addr->Ipv6.sin6_port;
+        memcpy(&ip_out[0], &addr->Ipv6.sin6_addr.s6_addr[0], 8);
+        memcpy(&ip_out[1], &addr->Ipv6.sin6_addr.s6_addr[8], 8);
+    } else {
+        *family_out = family;
+        *port_out = 0;
+        ip_out[0] = 0;
+        ip_out[1] = 0;
+    }
+}
+
+static void ice_pack_route(const QUIC_ADDR* local, const QUIC_ADDR* remote, uint64_t words[5])
+{
+    uint16_t lf = 0, lp = 0, rf = 0, rp = 0;
+    uint64_t lip[2], rip[2];
+    ice_pack_addr(local, &lf, &lp, lip);
+    ice_pack_addr(remote, &rf, &rp, rip);
+    words[0] = ((uint64_t)lf << 48) | ((uint64_t)lp << 32) | ((uint64_t)rf << 16) | (uint64_t)rp;
+    words[1] = lip[0];
+    words[2] = lip[1];
+    words[3] = rip[0];
+    words[4] = rip[1];
+}
+
+// Rebuild the lock-free fast-path cache from binding->routes under binding->routes_lock.
+static void ice_sync_fast_routes(wtf_ice_binding* binding)
+{
+    unsigned seq = atomic_load_explicit(&binding->route_seq, memory_order_relaxed);
+    atomic_store_explicit(&binding->route_seq, seq + 1u, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+
+    size_t count = ice_route_map_size(&binding->routes);
+    if (count <= WTF_ICE_FAST_ROUTES) {
+        size_t idx = 0;
+        for (ice_route_map_itr it = ice_route_map_first(&binding->routes);
+             !ice_route_map_is_end(it) && idx < WTF_ICE_FAST_ROUTES;
+             it = ice_route_map_next(it), ++idx) {
+            uint64_t words[5];
+            ice_pack_route(&it.data->key.local, &it.data->key.remote, words);
+            for (size_t w = 0; w < 5; ++w) {
+                atomic_store_explicit(&binding->fast_routes[idx].words[w], words[w],
+                                      memory_order_relaxed);
+            }
+        }
+    }
+    atomic_store_explicit(&binding->fast_route_count, count, memory_order_relaxed);
+    atomic_store_explicit(&binding->route_seq, seq + 2u, memory_order_release);
+}
+
+// Returns 1 if matched, 0 if absent, or -1 to fall back to routes_lock + hash map.
+static int ice_fast_route_lookup(wtf_ice_binding* binding, const QUIC_ADDR* local,
+                                 const QUIC_ADDR* remote)
+{
+    unsigned seq1 = atomic_load_explicit(&binding->route_seq, memory_order_acquire);
+    if (seq1 & 1u) {
+        return -1;
+    }
+    size_t count = atomic_load_explicit(&binding->fast_route_count, memory_order_relaxed);
+    if (count > WTF_ICE_FAST_ROUTES) {
+        return -1;
+    }
+    bool matched = false;
+    if (count > 0) {
+        uint64_t needle[5];
+        ice_pack_route(local, remote, needle);
+        for (size_t i = 0; i < count; ++i) {
+            uint64_t w0 = atomic_load_explicit(&binding->fast_routes[i].words[0],
+                                               memory_order_relaxed);
+            uint64_t w1 = atomic_load_explicit(&binding->fast_routes[i].words[1],
+                                               memory_order_relaxed);
+            uint64_t w2 = atomic_load_explicit(&binding->fast_routes[i].words[2],
+                                               memory_order_relaxed);
+            uint64_t w3 = atomic_load_explicit(&binding->fast_routes[i].words[3],
+                                               memory_order_relaxed);
+            uint64_t w4 = atomic_load_explicit(&binding->fast_routes[i].words[4],
+                                               memory_order_relaxed);
+            if (w0 == needle[0] && w1 == needle[1] && w2 == needle[2] && w3 == needle[3]
+                && w4 == needle[4]) {
+                matched = true;
+                break;
+            }
+        }
+    }
+    atomic_thread_fence(memory_order_acquire);
+    unsigned seq2 = atomic_load_explicit(&binding->route_seq, memory_order_relaxed);
+    if (seq1 != seq2) {
+        return -1;
+    }
+    return matched ? 1 : 0;
 }
 
 static wtf_ice_t* ice_find_route(const wtf_ice_binding* binding, ice_route_key key)
@@ -614,6 +763,7 @@ static wtf_result_t ice_add_route(wtf_ice_t* ice)
         mtx_unlock(&binding->routes_lock);
         return WTF_ERROR_REJECTED;
     }
+    ice_sync_fast_routes(binding);
     ice->path.Binding = binding->quic;
     mtx_unlock(&binding->routes_lock);
     return WTF_SUCCESS;
@@ -628,17 +778,55 @@ static void ice_remove_route(wtf_ice_t* ice)
     mtx_lock(&binding->routes_lock);
     ice_route_key key = {.local = ice->path.Local, .remote = ice->path.Remote};
     ice_route_map_erase(&binding->routes, key);
+    ice_sync_fast_routes(binding);
     ice->path.Binding = NULL;
     mtx_unlock(&binding->routes_lock);
+}
+
+static void ice_binding_update_stun_limit(wtf_ice_binding* binding)
+{
+    size_t limit = binding->users * (size_t)WTF_ICE_PENDING_STUN_PER_AGENT;
+    if (limit < WTF_ICE_PENDING_STUN_PER_AGENT) {
+        limit = WTF_ICE_PENDING_STUN_PER_AGENT;
+    } else if (limit > WTF_ICE_PENDING_STUN_MAX) {
+        limit = WTF_ICE_PENDING_STUN_MAX;
+    }
+    atomic_store_explicit(&binding->stun_limit, (unsigned)limit, memory_order_relaxed);
+}
+
+static void ice_binding_register_ufrag(wtf_ice_binding* binding, wtf_ice_t* ice)
+{
+    if (!binding || !ice->local_ufrag[0]) {
+        return;
+    }
+    ++binding->active_agents;
+    (void)ice_ufrag_map_get_or_insert(&binding->ufrags, ice->local_ufrag, ice);
+}
+
+static void ice_binding_unregister_ufrag(wtf_ice_binding* binding, wtf_ice_t* ice)
+{
+    if (!binding || !ice->local_ufrag[0]) {
+        return;
+    }
+    --binding->active_agents;
+    ice_ufrag_map_itr entry = ice_ufrag_map_get(&binding->ufrags, ice->local_ufrag);
+    if (!ice_ufrag_map_is_end(entry) && entry.data->val == ice) {
+        ice_ufrag_map_erase_itr(&binding->ufrags, entry);
+    }
 }
 
 static BOOLEAN QUIC_API ice_receive(void* context, const QUIC_ADDR* local, const QUIC_ADDR* remote,
                                     const uint8_t* data, uint16_t length, BOOLEAN stun)
 {
     wtf_ice_binding* binding = context;
-    QUIC_ADDR peer = normalized_address(remote);
     if (!stun) {
-        ice_route_key key = {.local = normalized_address(local), .remote = peer};
+        int fast = ice_fast_route_lookup(binding, local, remote);
+        if (fast >= 0) {
+            return fast != 0;
+        }
+        QUIC_ADDR local_scratch, remote_scratch;
+        ice_route_key key = {.local = *ice_normalize_address(local, &local_scratch),
+                             .remote = *ice_normalize_address(remote, &remote_scratch)};
         mtx_lock(&binding->routes_lock);
         BOOLEAN allowed = ice_find_route(binding, key) != NULL;
         mtx_unlock(&binding->routes_lock);
@@ -647,19 +835,33 @@ static BOOLEAN QUIC_API ice_receive(void* context, const QUIC_ADDR* local, const
 
     // Use a bounded control queue. The datapath never waits on the ICE lock
     // or invokes application code while it owns a MsQuic binding lock.
+    unsigned limit = atomic_load_explicit(&binding->stun_limit, memory_order_relaxed);
     mtx_lock(&binding->packets_lock);
     unsigned queued = atomic_load_explicit(&binding->packet_count, memory_order_relaxed);
-    if (queued < WTF_ICE_PENDING_STUN_LIMIT) {
-        wtf_ice_packet* packet = malloc(sizeof(*packet) + length);
+    if (queued < limit) {
+        wtf_ice_packet* packet = NULL;
+        if (length <= WTF_ICE_STUN_POOL_BYTES && binding->free_packets) {
+            packet = binding->free_packets;
+            binding->free_packets = packet->next;
+            --binding->free_packet_count;
+        } else {
+            uint32_t capacity = length <= WTF_ICE_STUN_POOL_BYTES ? WTF_ICE_STUN_POOL_BYTES
+                                                                  : (uint32_t)length;
+            packet = malloc(sizeof(*packet) + capacity);
+            if (packet) {
+                packet->capacity = capacity;
+            }
+        }
         if (packet) {
+            QUIC_ADDR local_scratch, remote_scratch;
             packet->next = NULL;
-            packet->local = normalized_address(local);
-            packet->remote = peer;
+            packet->local = *ice_normalize_address(local, &local_scratch);
+            packet->remote = *ice_normalize_address(remote, &remote_scratch);
             packet->length = length;
             memcpy(packet->bytes, data, length);
             *binding->packet_tail = packet;
             binding->packet_tail = &packet->next;
-            atomic_store_explicit(&binding->packet_count, queued + 1, memory_order_release);
+            atomic_store_explicit(&binding->packet_count, queued + 1u, memory_order_release);
             mtx_unlock(&binding->packets_lock);
             if (queued == 0) {
                 ice_wake(binding->runtime);
@@ -674,11 +876,69 @@ static BOOLEAN QUIC_API ice_receive(void* context, const QUIC_ADDR* local, const
     return FALSE;
 }
 
+typedef struct {
+    wtf_ice_binding* binding;
+    wtf_ice_t* target;
+    bool fallback;
+} ice_stun_dispatch_ctx;
+
+static bool ice_extract_stun_request_ufrag(const uint8_t* bytes, uint32_t length, char out[257])
+{
+    if (length < 20 || bytes[0] != 0x00 || bytes[1] != 0x01) {
+        return false;
+    }
+    uint32_t msg_len = ((uint32_t)bytes[2] << 8) | bytes[3];
+    uint32_t end = 20u + msg_len;
+    if (end > length) {
+        return false;
+    }
+    uint32_t offset = 20u;
+    while (offset + 4u <= end) {
+        uint16_t attr_type = (uint16_t)(((uint16_t)bytes[offset] << 8) | bytes[offset + 1]);
+        uint16_t attr_len = (uint16_t)(((uint16_t)bytes[offset + 2] << 8) | bytes[offset + 3]);
+        offset += 4u;
+        if (attr_len > end - offset) {
+            return false;
+        }
+        if (attr_type == 0x0006u) {
+            const uint8_t* colon = memchr(bytes + offset, ':', attr_len);
+            if (!colon) {
+                return false;
+            }
+            size_t ufrag_len = (size_t)(colon - (bytes + offset));
+            if (ufrag_len == 0 || ufrag_len > 256) {
+                return false;
+            }
+            memcpy(out, bytes + offset, ufrag_len);
+            out[ufrag_len] = '\0';
+            return true;
+        }
+        uint32_t padded = ((uint32_t)attr_len + 3u) & ~3u;
+        if (padded > end - offset) {
+            return false;
+        }
+        offset += padded;
+    }
+    return false;
+}
+
 static void ice_dispatch_stun(juice_external_packet_t* parsed, void* context)
 {
-    wtf_ice_binding* binding = context;
+    ice_stun_dispatch_ctx* dispatch = context;
+    if (dispatch->target) {
+        wtf_ice_t* ice = dispatch->target;
+        if (ice->agent && !ice_terminal(ice)
+            && juice_external_receive(ice->agent, parsed) == JUICE_ERR_SUCCESS) {
+            ice->check_deadline = 0;
+            return;
+        }
+        if (!dispatch->fallback) {
+            return;
+        }
+    }
+    wtf_ice_binding* binding = dispatch->binding;
     for (wtf_ice_t* ice = binding->agents; ice; ice = ice->binding_next) {
-        if (!ice->agent || ice_terminal(ice)) {
+        if (ice == dispatch->target || !ice->agent || ice_terminal(ice)) {
             continue;
         }
         if (juice_external_receive(ice->agent, parsed) == JUICE_ERR_SUCCESS) {
@@ -702,26 +962,91 @@ static bool ice_pump_stun(wtf_ice_binding* binding)
         return false;
     }
     mtx_lock(&binding->packets_lock);
-    wtf_ice_packet* packet = binding->first_packet;
-    if (packet) {
-        binding->first_packet = packet->next;
-        if (!binding->first_packet) {
-            binding->packet_tail = &binding->first_packet;
-        }
-        atomic_fetch_sub_explicit(&binding->packet_count, 1, memory_order_release);
+    wtf_ice_packet* batch = binding->first_packet;
+    wtf_ice_packet* batch_tail = NULL;
+    unsigned popped = 0;
+    while (binding->first_packet && popped < WTF_ICE_STUN_BATCH_LIMIT) {
+        batch_tail = binding->first_packet;
+        binding->first_packet = batch_tail->next;
+        ++popped;
+    }
+    if (batch_tail) {
+        batch_tail->next = NULL;
+    }
+    if (!binding->first_packet) {
+        binding->packet_tail = &binding->first_packet;
+    }
+    if (popped) {
+        atomic_fetch_sub_explicit(&binding->packet_count, popped, memory_order_release);
     }
     bool more = binding->first_packet != NULL;
     mtx_unlock(&binding->packets_lock);
-    if (!packet) {
+    if (!batch) {
         return false;
     }
 
-    // Malformed or unrelated STUN is an expected network input and is dropped.
-    juice_external_decode((const struct sockaddr*)&packet->remote,
-                          ice_address_size(&packet->remote), (const struct sockaddr*)&packet->local,
-                          ice_address_size(&packet->local), (char*)packet->bytes, packet->length,
-                          ice_dispatch_stun, binding);
-    free(packet);
+    wtf_ice_packet* recycled = NULL;
+    unsigned recycled_count = 0;
+    while (batch) {
+        wtf_ice_packet* packet = batch;
+        batch = packet->next;
+
+        if (binding->active_agents > 0) {
+            bool decode = true;
+            ice_stun_dispatch_ctx dispatch = {.binding = binding, .target = NULL, .fallback = true};
+            if (binding->users == 1) {
+                dispatch.target = binding->agents;
+                dispatch.fallback = false;
+            } else {
+                char ufrag[257];
+                if (ice_extract_stun_request_ufrag(packet->bytes, packet->length, ufrag)) {
+                    bool all_indexed = ice_ufrag_map_size(&binding->ufrags)
+                        == binding->active_agents;
+                    ice_ufrag_map_itr entry = ice_ufrag_map_get(&binding->ufrags, ufrag);
+                    if (!ice_ufrag_map_is_end(entry)) {
+                        dispatch.target = entry.data->val;
+                        dispatch.fallback = !all_indexed;
+                    } else if (all_indexed) {
+                        decode = false;
+                    }
+                }
+            }
+            if (decode) {
+                // Malformed or unrelated STUN is an expected network input and is dropped.
+                juice_external_decode((const struct sockaddr*)&packet->remote,
+                                      ice_address_size(&packet->remote),
+                                      (const struct sockaddr*)&packet->local,
+                                      ice_address_size(&packet->local), (char*)packet->bytes,
+                                      packet->length, ice_dispatch_stun, &dispatch);
+            }
+        }
+
+        if (packet->capacity == WTF_ICE_STUN_POOL_BYTES
+            && recycled_count < WTF_ICE_STUN_POOL_LIMIT) {
+            packet->next = recycled;
+            recycled = packet;
+            ++recycled_count;
+        } else {
+            free(packet);
+        }
+    }
+
+    if (recycled) {
+        mtx_lock(&binding->packets_lock);
+        while (recycled && binding->free_packet_count < WTF_ICE_STUN_POOL_LIMIT) {
+            wtf_ice_packet* packet = recycled;
+            recycled = packet->next;
+            packet->next = binding->free_packets;
+            binding->free_packets = packet;
+            ++binding->free_packet_count;
+        }
+        mtx_unlock(&binding->packets_lock);
+        while (recycled) {
+            wtf_ice_packet* packet = recycled;
+            recycled = packet->next;
+            free(packet);
+        }
+    }
     return more;
 }
 
@@ -730,115 +1055,83 @@ bool wtf_ice_is_usable_local_address(const QUIC_ADDR* address)
     if (!address) {
         return false;
     }
-    QUIC_ADDR value = normalized_address(address);
-    if (QuicAddrIsWildCard(&value)) {
+    QUIC_ADDR scratch;
+    const QUIC_ADDR* value = ice_normalize_address(address, &scratch);
+    if (QuicAddrIsWildCard(value)) {
         return false;
     }
-    if (QuicAddrGetFamily(&value) == QUIC_ADDRESS_FAMILY_INET) {
-        uint32_t ip = ntohl(value.Ipv4.sin_addr.s_addr);
+    if (QuicAddrGetFamily(value) == QUIC_ADDRESS_FAMILY_INET) {
+        uint32_t ip = ntohl(value->Ipv4.sin_addr.s_addr);
         return (ip >> 24) != 127 && (ip >> 16) != 0xa9fe && (ip >> 28) != 0xe
             && ip != 0xffffffffu;
     }
-    if (QuicAddrGetFamily(&value) == QUIC_ADDRESS_FAMILY_INET6) {
-        const struct in6_addr* ip = &value.Ipv6.sin6_addr;
+    if (QuicAddrGetFamily(value) == QUIC_ADDRESS_FAMILY_INET6) {
+        const struct in6_addr* ip = &value->Ipv6.sin6_addr;
         return !IN6_IS_ADDR_LOOPBACK(ip) && !IN6_IS_ADDR_LINKLOCAL(ip)
             && !IN6_IS_ADDR_MULTICAST(ip);
     }
     return false;
 }
 
-static void ice_add_local_address(wtf_ice_t* ice, const struct sockaddr* address)
+typedef struct {
+    ice_local_candidate candidates[WTF_ICE_MAX_LOCAL_ADDRESSES];
+    size_t count;
+    uint16_t port;
+    bool apply_rules;
+    const wtf_ice_interface_preference_t* preferences;
+} ice_local_gather_ctx;
+
+static void ice_collect_local_address(ice_local_gather_ctx* gather, const struct sockaddr* address,
+                                      const wtf_interface_info_t* preclassified)
 {
-    if (!address || ice->local_count == WTF_ICE_MAX_LOCAL_ADDRESSES) {
+    if (!address || gather->count == WTF_ICE_MAX_LOCAL_ADDRESSES) {
         return;
     }
-    QUIC_ADDR value = {0};
+    QUIC_ADDR raw = {0};
     if (address->sa_family == AF_INET) {
-        memcpy(&value, address, sizeof(value.Ipv4));
+        memcpy(&raw, address, sizeof(raw.Ipv4));
     } else if (address->sa_family == AF_INET6) {
-        memcpy(&value, address, sizeof(value.Ipv6));
+        memcpy(&raw, address, sizeof(raw.Ipv6));
     } else {
         return;
     }
 
-    value = normalized_address(&value);
+    QUIC_ADDR scratch;
+    QUIC_ADDR value = *ice_normalize_address(&raw, &scratch);
     if (!wtf_ice_is_usable_local_address(&value)) {
         return;
     }
-    QuicAddrSetPort(&value, QuicAddrGetPort(&ice->binding->address));
-    for (size_t i = 0; i < ice->local_count; ++i) {
-        if (QuicAddrCompare(&value, &ice->local_addresses[i].address)) {
+    QuicAddrSetPort(&value, gather->port);
+    for (size_t i = 0; i < gather->count; ++i) {
+        if (QuicAddrCompare(&value, &gather->candidates[i].address)) {
             return;
         }
     }
+
+    wtf_interface_info_t interface_info = {0};
+    if (preclassified) {
+        interface_info = *preclassified;
+    } else {
+        wtf_ice_classify_interface(&value, &interface_info);
+    }
     wtf_ice_interface_preference_t preference = WTF_ICE_INTERFACE_DEFAULT;
-    if (ice->config.interface_rule_count) {
-        wtf_interface_info_t interface;
-        wtf_ice_classify_interface(&value, &interface);
-        preference = ice->interface_preferences[interface.type];
+    if (gather->apply_rules) {
+        preference = gather->preferences[interface_info.type];
         if (preference == WTF_ICE_INTERFACE_EXCLUDE) {
             return;
         }
     }
-    ice->local_addresses[ice->local_count++] = (ice_local_candidate) {value, preference};
+    gather->candidates[gather->count++] = (ice_local_candidate) {
+        .address = value, .preference = preference, .interface_info = interface_info};
 }
 
-static void ice_gather_bound_addresses(wtf_ice_t* ice)
+static void ice_enumerate_local_cb(const struct sockaddr* address,
+                                   const wtf_interface_info_t* info, void* context)
 {
-    if (QuicAddrGetFamily(&ice->fixed_source)) {
-        ice_add_local_address(ice, (const struct sockaddr*)&ice->fixed_source);
-        return;
-    }
-    if (!QuicAddrIsWildCard(&ice->binding->address)) {
-        ice_add_local_address(ice, (const struct sockaddr*)&ice->binding->address);
-        return;
-    }
-
-#ifdef _WIN32
-    ULONG size = 16 * 1024;
-    IP_ADAPTER_ADDRESSES* list = malloc(size);
-    if (!list) {
-        return;
-    }
-    ULONG result = GetAdaptersAddresses(
-        AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL,
-        list, &size);
-    if (result == ERROR_BUFFER_OVERFLOW) {
-        free(list);
-        list = malloc(size);
-        if (!list) {
-            return;
-        }
-        result = GetAdaptersAddresses(
-            AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-            NULL, list, &size);
-    }
-    if (result == NO_ERROR) {
-        for (IP_ADAPTER_ADDRESSES* it = list; it; it = it->Next) {
-            if (it->OperStatus != IfOperStatusUp || it->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
-                continue;
-            }
-            for (IP_ADAPTER_UNICAST_ADDRESS* ip = it->FirstUnicastAddress; ip; ip = ip->Next) {
-                ice_add_local_address(ice, ip->Address.lpSockaddr);
-            }
-        }
-    }
-    free(list);
-#else
-    struct ifaddrs* list;
-    if (getifaddrs(&list) != 0) {
-        return;
-    }
-    for (struct ifaddrs* it = list; it; it = it->ifa_next) {
-        if ((it->ifa_flags & (IFF_UP | IFF_LOOPBACK)) == IFF_UP) {
-            ice_add_local_address(ice, it->ifa_addr);
-        }
-    }
-    freeifaddrs(list);
-#endif
+    ice_collect_local_address(context, address, info);
 }
 
-static void ice_order_local_addresses(wtf_ice_t* ice)
+static void ice_order_local_candidates(ice_local_candidate* candidates, size_t total)
 {
     // RFC 8421 §4. Interleave families within each interface preference group.
     static const wtf_ice_interface_preference_t preferences[] = {
@@ -847,17 +1140,17 @@ static void ice_order_local_addresses(wtf_ice_t* ice)
     size_t count = 0;
     for (size_t group = 0; group < sizeof(preferences) / sizeof(preferences[0]); ++group) {
         size_t ipv6 = 0, ipv4 = 0;
-        while (ipv6 < ice->local_count || ipv4 < ice->local_count) {
-            while (ipv6 < ice->local_count) {
-                ice_local_candidate candidate = ice->local_addresses[ipv6++];
+        while (ipv6 < total || ipv4 < total) {
+            while (ipv6 < total) {
+                ice_local_candidate candidate = candidates[ipv6++];
                 if (candidate.preference == preferences[group]
                     && QuicAddrGetFamily(&candidate.address) == QUIC_ADDRESS_FAMILY_INET6) {
                     ordered[count++] = candidate;
                     break;
                 }
             }
-            while (ipv4 < ice->local_count) {
-                ice_local_candidate candidate = ice->local_addresses[ipv4++];
+            while (ipv4 < total) {
+                ice_local_candidate candidate = candidates[ipv4++];
                 if (candidate.preference == preferences[group]
                     && QuicAddrGetFamily(&candidate.address) == QUIC_ADDRESS_FAMILY_INET) {
                     ordered[count++] = candidate;
@@ -866,7 +1159,21 @@ static void ice_order_local_addresses(wtf_ice_t* ice)
             }
         }
     }
-    memcpy(ice->local_addresses, ordered, count * sizeof(*ordered));
+    memcpy(candidates, ordered, count * sizeof(*ordered));
+}
+
+static void ice_gather_local_addresses(const QUIC_ADDR* fixed_source,
+                                       const QUIC_ADDR* binding_address,
+                                       ice_local_gather_ctx* gather)
+{
+    if (QuicAddrGetFamily(fixed_source)) {
+        ice_collect_local_address(gather, (const struct sockaddr*)fixed_source, NULL);
+    } else if (!QuicAddrIsWildCard(binding_address)) {
+        ice_collect_local_address(gather, (const struct sockaddr*)binding_address, NULL);
+    } else {
+        wtf_ice_enumerate_local_addresses(true, ice_enumerate_local_cb, gather);
+    }
+    ice_order_local_candidates(gather->candidates, gather->count);
 }
 
 static int ice_external_address(size_t index, struct sockaddr* address, size_t* length, void* ctx)
@@ -1009,7 +1316,17 @@ static void ice_nominate(wtf_ice_t* ice, juice_agent_t* agent)
         .remote_candidate = ice_candidate(&selected.remote),
         .local_endpoint = ice_endpoint(&selected.base),
         .remote_endpoint = ice_endpoint(&selected.remote.endpoint)};
-    wtf_ice_classify_interface(&ice->path.Local, &ice->pair.local_interface);
+    bool classified = false;
+    for (size_t i = 0; i < ice->local_count; ++i) {
+        if (QuicAddrCompareIp(&ice->local_addresses[i].address, &ice->path.Local)) {
+            ice->pair.local_interface = ice->local_addresses[i].interface_info;
+            classified = true;
+            break;
+        }
+    }
+    if (!classified) {
+        wtf_ice_classify_interface(&ice->path.Local, &ice->pair.local_interface);
+    }
     ice_set_state(ice, WTF_ICE_COMPLETED, WTF_SUCCESS, NULL);
 }
 
@@ -1044,6 +1361,12 @@ static void ice_release_binding(wtf_ice_binding* binding)
         binding->first_packet = packet->next;
         free(packet);
     }
+    while (binding->free_packets) {
+        wtf_ice_packet* packet = binding->free_packets;
+        binding->free_packets = packet->next;
+        free(packet);
+    }
+    ice_ufrag_map_cleanup(&binding->ufrags);
     ice_route_map_cleanup(&binding->routes);
     mtx_destroy(&binding->routes_lock);
     mtx_destroy(&binding->packets_lock);
@@ -1054,8 +1377,13 @@ static void ice_use_binding(wtf_ice_t* ice, wtf_ice_binding* binding)
 {
     ice->binding = binding;
     ice->binding_next = binding->agents;
+    if (binding->agents) {
+        binding->agents->binding_prev = &ice->binding_next;
+    }
+    ice->binding_prev = &binding->agents;
     binding->agents = ice;
     ++binding->users;
+    ice_binding_update_stun_limit(binding);
 }
 
 static wtf_result_t ice_open_binding(wtf_ice_t* ice)
@@ -1099,13 +1427,31 @@ static wtf_result_t ice_open_binding(wtf_ice_t* ice)
         free(binding);
         return WTF_ERROR_INTERNAL;
     }
+    atomic_init(&binding->route_seq, 0);
+    atomic_init(&binding->fast_route_count, 0);
+    for (size_t i = 0; i < WTF_ICE_FAST_ROUTES; ++i) {
+        for (size_t w = 0; w < 5; ++w) {
+            atomic_init(&binding->fast_routes[i].words[w], 0);
+        }
+    }
     atomic_init(&binding->packet_count, 0);
+    atomic_init(&binding->stun_limit, WTF_ICE_PENDING_STUN_PER_AGENT);
     ice_route_map_init(&binding->routes);
+    ice_ufrag_map_init(&binding->ufrags);
     binding->runtime = runtime;
     binding->packet_tail = &binding->first_packet;
     binding->server = server;
     binding->configured_address = local;
     binding->socket_mode = socket_mode;
+
+    uint32_t span = (uint32_t)port_max - (uint32_t)port_min + 1u;
+    uint32_t start_offset = 0;
+    if (span > 1u) {
+        if (runtime->next_port >= port_min && runtime->next_port <= port_max) {
+            start_offset = (uint32_t)(runtime->next_port - port_min);
+        }
+        runtime->next_port = (uint16_t)(port_min + ((start_offset + 1u) % span));
+    }
 
     // Open sockets and MsQuic listeners outside runtime->lock to avoid inverting locks
     // with MsQuic worker callbacks (and ListenerClose waiting on MsQuic's worker thread).
@@ -1113,14 +1459,18 @@ static wtf_result_t ice_open_binding(wtf_ice_t* ice)
     mtx_unlock(&runtime->lock);
 
     QUIC_STATUS status = QUIC_STATUS_ADDRESS_IN_USE;
-    for (uint32_t port = port_min; port <= port_max; ++port) {
-        QuicAddrSetPort(&local, (uint16_t)port);
+    uint16_t bound_port = 0;
+    for (uint32_t i = 0; i < span; ++i) {
+        uint16_t port = (uint16_t)(port_min + ((start_offset + i) % span));
+        QuicAddrSetPort(&local, port);
         status = runtime->quic.Open(&local, server != NULL, ice_receive, binding, &binding->quic);
         if (status != QUIC_STATUS_ADDRESS_IN_USE) {
+            bound_port = port;
             break;
         }
     }
     if (QUIC_FAILED(status)) {
+        ice_ufrag_map_cleanup(&binding->ufrags);
         ice_route_map_cleanup(&binding->routes);
         mtx_destroy(&binding->packets_lock);
         mtx_destroy(&binding->routes_lock);
@@ -1141,6 +1491,9 @@ static wtf_result_t ice_open_binding(wtf_ice_t* ice)
     }
 
     mtx_lock(&runtime->lock);
+    if (span > 1u) {
+        runtime->next_port = (uint16_t)(port_min + (((uint32_t)(bound_port - port_min) + 1u) % span));
+    }
     if (ice_terminal(ice)) {
         mtx_unlock(&runtime->lock);
         ice_release_binding(binding);
@@ -1160,6 +1513,10 @@ static wtf_result_t ice_open_binding(wtf_ice_t* ice)
         }
     }
     binding->next = runtime->bindings;
+    if (runtime->bindings) {
+        runtime->bindings->prev = &binding->next;
+    }
+    binding->prev = &runtime->bindings;
     runtime->bindings = binding;
     ice_use_binding(ice, binding);
     return WTF_SUCCESS;
@@ -1294,9 +1651,8 @@ static bool ice_process_migration(wtf_ice_t* ice)
     return true;
 }
 
-static void ice_destroy_generation(struct wtf_ice_runtime* runtime, wtf_ice_t** slot)
+static void ice_destroy_generation(struct wtf_ice_runtime* runtime, wtf_ice_t* ice)
 {
-    wtf_ice_t* ice = *slot;
     wtf_ice_binding* binding = ice->binding;
     wtf_connection* conn = ice->connection;
     bool shutdown = conn && conn->ice == ice;
@@ -1312,6 +1668,9 @@ static void ice_destroy_generation(struct wtf_ice_runtime* runtime, wtf_ice_t** 
     ice->connection = NULL;
     ice->attachment = ICE_PATH_UNATTACHED;
     ice_remove_route(ice);
+    if (binding) {
+        ice_binding_unregister_ufrag(binding, ice);
+    }
     if (ice->agent) {
         ice->last_role = ice_role(ice);
         juice_external_get_stats(ice->agent, &ice->final_stats);
@@ -1319,21 +1678,27 @@ static void ice_destroy_generation(struct wtf_ice_runtime* runtime, wtf_ice_t** 
         ice->agent = NULL;
     }
     if (binding) {
-        wtf_ice_t** member = &binding->agents;
-        while (*member != ice) {
-            member = &(*member)->binding_next;
+        if (ice->binding_prev) {
+            *ice->binding_prev = ice->binding_next;
+            if (ice->binding_next) {
+                ice->binding_next->binding_prev = ice->binding_prev;
+            }
+            ice->binding_prev = NULL;
+            ice->binding_next = NULL;
         }
-        *member = ice->binding_next;
-        ice->binding_next = NULL;
-    }
-    if (binding && --binding->users == 0) {
-        wtf_ice_binding** link = &runtime->bindings;
-        while (*link != binding) {
-            link = &(*link)->next;
+        if (--binding->users == 0) {
+            if (binding->prev) {
+                *binding->prev = binding->next;
+                if (binding->next) {
+                    binding->next->prev = binding->prev;
+                }
+                binding->prev = NULL;
+                binding->next = NULL;
+            }
+        } else {
+            ice_binding_update_stun_limit(binding);
+            binding = NULL;
         }
-        *link = binding->next;
-    } else {
-        binding = NULL;
     }
     ice->binding = NULL;
 
@@ -1349,11 +1714,14 @@ static void ice_destroy_generation(struct wtf_ice_runtime* runtime, wtf_ice_t** 
         ice_release_binding(binding);
     }
     mtx_lock(&runtime->lock);
-    slot = &runtime->agents;
-    while (*slot != ice) {
-        slot = &(*slot)->next;
+    if (ice->prev) {
+        *ice->prev = ice->next;
+        if (ice->next) {
+            ice->next->prev = ice->prev;
+        }
+        ice->prev = NULL;
+        ice->next = NULL;
     }
-    *slot = ice->next;
     cnd_broadcast(&runtime->drained);
     wtf_ice_unref(ice);  // Registry reference.
 }
@@ -1399,7 +1767,6 @@ static int ice_worker(void* arg)
         }
 
         ice_set_log_runtime(runtime);
-        wtf_ice_t** slot = &runtime->agents;
         uint32_t wait_ms = 60000;
         for (wtf_ice_binding* binding = runtime->bindings; binding; binding = binding->next) {
             if (ice_pump_stun(binding)) {
@@ -1407,19 +1774,19 @@ static int ice_worker(void* arg)
             }
         }
         uint64_t now = juice_external_now();
-        while (*slot) {
-            wtf_ice_t* ice = *slot;
+        wtf_ice_t* ice = runtime->agents;
+        while (ice) {
             if (ice_process_migration(ice)) {
                 now = juice_external_now();
-                slot = &runtime->agents;
+                ice = runtime->agents;
                 continue;
             }
             if (ice_terminal(ice) && !ice_gathering_blocked(ice->gathering)
                 && ice->attachment != ICE_PATH_BINDING && !ice_path_submitting(ice->attachment)
                 && !ice_path_probing(ice->attachment)) {
-                ice_destroy_generation(runtime, slot);
+                ice_destroy_generation(runtime, ice);
                 now = juice_external_now();
-                slot = &runtime->agents;
+                ice = runtime->agents;
                 continue;
             }
             if (ice->agent && !ice_terminal(ice)) {
@@ -1432,7 +1799,7 @@ static int ice_worker(void* arg)
                     wait_ms = (uint32_t)(ice->check_deadline - now);
                 }
             }
-            slot = &ice->next;
+            ice = ice->next;
         }
         ice_set_log_runtime(NULL);
         if (runtime->first) {
@@ -1603,6 +1970,10 @@ wtf_result_t wtf_ice_create(wtf_context_t* context, const wtf_ice_config_t* conf
     ice->generation_id = ++runtime->next_generation_id;
     wtf_ice_ref(ice);
     ice->next = runtime->agents;
+    if (runtime->agents) {
+        runtime->agents->prev = &ice->next;
+    }
+    ice->prev = &runtime->agents;
     runtime->agents = ice;
     mtx_unlock(&runtime->lock);
     *out = ice;
@@ -1665,13 +2036,34 @@ wtf_result_t wtf_ice_start(wtf_ice_t* ice)
         ice_fail(ice, WTF_ICE_FAILURE_BINDING, result,
                  "Could not open the ICE UDP binding or listener");
     } else {
-        ice_gather_bound_addresses(ice);
-        if (!ice->local_count) {
+        QUIC_ADDR fixed_source = ice->fixed_source;
+        QUIC_ADDR binding_address = ice->binding->address;
+        wtf_ice_interface_preference_t preferences[WTF_INTERFACE_LOOPBACK + 1];
+        memcpy(preferences, ice->interface_preferences, sizeof(preferences));
+        ice_local_gather_ctx gather = {.count = 0,
+                                       .port = QuicAddrGetPort(&binding_address),
+                                       .apply_rules = ice->config.interface_rule_count != 0,
+                                       .preferences = preferences};
+        ice->gathering = ICE_GATHERING_ENUMERATING;
+        ice_set_log_runtime(NULL);
+        mtx_unlock(&runtime->lock);
+        ice_gather_local_addresses(&fixed_source, &binding_address, &gather);
+        mtx_lock(&runtime->lock);
+        ice_set_log_runtime(runtime);
+        ice->gathering = ICE_GATHERING_CANDIDATES;
+        if (ice_terminal(ice)) {
+            result = WTF_ERROR_INVALID_STATE;
+            ice_finish_gathering(ice);
+            goto done;
+        }
+        if (!gather.count) {
             ice_fail(ice, WTF_ICE_FAILURE_NO_LOCAL_CANDIDATES, WTF_ERROR_NOT_FOUND,
                      "No usable local ICE candidate addresses");
             goto done;
         }
-        ice_order_local_addresses(ice);
+        memcpy(ice->local_addresses, gather.candidates,
+               gather.count * sizeof(*ice->local_addresses));
+        ice->local_count = gather.count;
         juice_config_t config = {
             .concurrency_mode = JUICE_CONCURRENCY_MODE_EXTERNAL,
             .stun_server_port = ice->config.stun_port,
@@ -1700,6 +2092,7 @@ wtf_result_t wtf_ice_start(wtf_ice_t* ice)
         } else {
             memcpy(ice->local_ufrag, ufrag, strlen(ufrag) + 1);
             memcpy(ice->local_password, password, strlen(password) + 1);
+            ice_binding_register_ufrag(ice->binding, ice);
             result = ice_emit_signal(ice, WTF_ICE_DESCRIPTION, NULL, NULL);
             if (result != WTF_SUCCESS) {
                 ice_fail(ice, WTF_ICE_FAILURE_INTERNAL, result,
@@ -1912,7 +2305,9 @@ QUIC_STATUS wtf_ice_admit(wtf_ice_binding* binding, wtf_connection* conn, const 
                           const QUIC_ADDR* remote)
 {
     struct wtf_ice_runtime* runtime = binding->runtime;
-    ice_route_key key = {.local = normalized_address(local), .remote = normalized_address(remote)};
+    QUIC_ADDR local_scratch, remote_scratch;
+    ice_route_key key = {.local = *ice_normalize_address(local, &local_scratch),
+                         .remote = *ice_normalize_address(remote, &remote_scratch)};
     mtx_lock(&runtime->lock);
     // Runtime lock excludes all route table writers.
     wtf_ice_t* ice = ice_find_route(binding, key);
@@ -1991,11 +2386,12 @@ void wtf_ice_peer_address_changed(wtf_connection* conn, const QUIC_ADDR* address
     if (!runtime || conn->role != WTF_ENDPOINT_SERVER) {
         return;
     }
-    QUIC_ADDR remote = normalized_address(address);
+    QUIC_ADDR remote_scratch;
+    const QUIC_ADDR* remote = ice_normalize_address(address, &remote_scratch);
     mtx_lock(&runtime->lock);
     wtf_ice_t* next = conn->ice_replacement;
     if (next && next->attachment == ICE_PATH_PREPARED && next->state == WTF_ICE_COMPLETED
-        && QuicAddrCompare(&next->path.Remote, &remote)) {
+        && QuicAddrCompare(&next->path.Remote, remote)) {
         wtf_ice_ref(next);
         ice_commit_migration(conn, next);
     } else {
@@ -2344,8 +2740,8 @@ wtf_result_t wtf_session_get_local_interface(wtf_session_t* session, wtf_interfa
     if (QUIC_FAILED(status)) {
         return ice_quic_result(status);
     }
-    address = normalized_address(&address);
-    wtf_ice_classify_interface(&address, info);
+    QUIC_ADDR scratch;
+    wtf_ice_classify_interface(ice_normalize_address(&address, &scratch), info);
     return WTF_SUCCESS;
 }
 
