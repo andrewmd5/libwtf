@@ -75,7 +75,3 @@ different connections. Receive data and response headers are callback-only views
 
 Enable `WTF_BUILD_CPP` along with `WTF_BUILD_TESTS` or `WTF_BUILD_SAMPLES` to build
 the wrapper tests or [C++ echo server](samples/echo_cpp.cc).
-
-## License
-
-MIT
