@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <thread>
@@ -16,7 +17,7 @@ extern "C" {
 #include "utils.h"
 #include "varint.h"
 #ifdef WTF_EXPERIMENTAL_ICE
-#include "ice.h"
+#include "ice/ice_internal.h"
 #endif
 
 wtf_result_t handle_request_stream(wtf_session_t*, const char*);
@@ -1304,7 +1305,178 @@ TEST_F(LifetimeRegression, ClientSessionUsesPeerCreditReceivedDuringHandshake)
     conn->role = WTF_ENDPOINT_SERVER;
 }
 
+TEST_F(LifetimeRegression, PeerAddressChangedSynchronizesWithGetPeerAddress)
+{
+    auto* session = Session();
+    QUIC_ADDR addr_v4 = {};
+    QUIC_ADDR addr_v6 = {};
+    ASSERT_TRUE(QuicAddrFromString("192.0.2.10", 4001, &addr_v4));
+    ASSERT_TRUE(QuicAddrFromString("2001:db8::20", 5002, &addr_v6));
+
+    // Seed initial peer address before concurrent updates start.
+    QUIC_CONNECTION_EVENT init_ev = {};
+    init_ev.Type = QUIC_CONNECTION_EVENT_PEER_ADDRESS_CHANGED;
+    init_ev.PEER_ADDRESS_CHANGED.Address = &addr_v4;
+    wtf_connection_callback(nullptr, conn, &init_ev);
+
+    std::atomic<bool> start {false};
+    std::thread writer([&] {
+        while (!start.load(std::memory_order_acquire)) {
+        }
+        for (int i = 0; i < 2000; ++i) {
+            QUIC_CONNECTION_EVENT ev = {};
+            ev.Type = QUIC_CONNECTION_EVENT_PEER_ADDRESS_CHANGED;
+            ev.PEER_ADDRESS_CHANGED.Address = (i & 1) ? &addr_v6 : &addr_v4;
+            wtf_connection_callback(nullptr, conn, &ev);
+        }
+    });
+    std::thread reader([&] {
+        while (!start.load(std::memory_order_acquire)) {
+        }
+        for (int i = 0; i < 2000; ++i) {
+            QUIC_ADDR observed = {};
+            size_t len = sizeof(observed);
+            ASSERT_EQ(WTF_SUCCESS, wtf_session_get_peer_address(session, &observed, &len));
+            ASSERT_EQ(sizeof(QUIC_ADDR), len);
+            bool is_v4 = QuicAddrCompare(&observed, &addr_v4);
+            bool is_v6 = QuicAddrCompare(&observed, &addr_v6);
+            ASSERT_TRUE(is_v4 || is_v6);
+        }
+    });
+    start.store(true, std::memory_order_release);
+    writer.join();
+    reader.join();
+}
+
 #ifdef WTF_EXPERIMENTAL_ICE
+TEST_F(LifetimeRegression, ClosedSessionRejectsIceQueriesAndMigration)
+{
+    auto* session = Session();
+    wtf_ice_config_t cfg = {};
+    cfg.role = WTF_ICE_CONTROLLED;
+    cfg.on_signal = [](wtf_ice_t*, const wtf_ice_signal_t*, void*) {};
+    wtf_ice_t* next = nullptr;
+    wtf_ice_pair_info_t pair = {};
+    wtf_interface_info_t info = {};
+
+    // Case 1: session marked WTF_SESSION_CLOSED while lifecycle is still live.
+    mtx_lock(&session->streams_mutex);
+    session->state = WTF_SESSION_CLOSED;
+    mtx_unlock(&session->streams_mutex);
+    EXPECT_EQ(WTF_ERROR_INVALID_STATE, wtf_session_prepare_ice_migration(session, &cfg, &next));
+    EXPECT_EQ(nullptr, next);
+    EXPECT_EQ(WTF_ERROR_NOT_FOUND, wtf_session_get_ice_path(session, &pair));
+    EXPECT_EQ(WTF_ERROR_INVALID_STATE, wtf_session_get_local_interface(session, &info));
+
+    // Case 2: session disposed via CONNECT stream shutdown while caller holds a ref.
+    mtx_lock(&session->streams_mutex);
+    session->state = WTF_SESSION_CONNECTED;
+    mtx_unlock(&session->streams_mutex);
+    wtf_session_ref(session);
+    Finish(connects.back());
+    connects.pop_back();
+    EXPECT_EQ(WTF_ERROR_INVALID_STATE, wtf_session_prepare_ice_migration(session, &cfg, &next));
+    EXPECT_EQ(nullptr, next);
+    EXPECT_EQ(WTF_ERROR_NOT_FOUND, wtf_session_get_ice_path(session, &pair));
+    EXPECT_EQ(WTF_ERROR_INVALID_STATE, wtf_session_get_local_interface(session, &info));
+    wtf_session_unref(session);
+}
+
+TEST(IceFastRouteTable, SeqlockFastPathAndOverflowFallbackUnderConcurrency)
+{
+    wtf_ice_binding binding = {};
+    ASSERT_EQ(thrd_success, mtx_init(&binding.routes_lock, mtx_plain));
+    atomic_init(&binding.route_seq, 0);
+    atomic_init(&binding.fast_route_count, 0);
+    for (size_t i = 0; i < WTF_ICE_FAST_ROUTES; ++i) {
+        for (size_t w = 0; w < 5; ++w) {
+            atomic_init(&binding.fast_routes[i].words[w], 0);
+        }
+    }
+    ice_route_map_init(&binding.routes);
+    binding.quic = reinterpret_cast<QUIC_WTF_ICE_BINDING>(static_cast<uintptr_t>(1));
+
+    auto make_ice = [&](const char* local_ip, uint16_t local_port, const char* remote_ip,
+                        uint16_t remote_port) {
+        wtf_ice_t ice = {};
+        ice.binding = &binding;
+        EXPECT_TRUE(QuicAddrFromString(local_ip, local_port, &ice.path.Local));
+        EXPECT_TRUE(QuicAddrFromString(remote_ip, remote_port, &ice.path.Remote));
+        return ice;
+    };
+
+    wtf_ice_t anchor = make_ice("192.0.2.1", 5000, "198.51.100.1", 6000);
+    wtf_ice_t second = make_ice("2001:db8::1", 5001, "2001:db8::2", 6001);
+    wtf_ice_t third = make_ice("192.0.2.3", 5002, "198.51.100.3", 6002);
+    QUIC_ADDR mapped_local = {}, mapped_remote = {}, unknown = {};
+    ASSERT_TRUE(QuicAddrFromString("::ffff:192.0.2.1", 5000, &mapped_local));
+    ASSERT_TRUE(QuicAddrFromString("::ffff:198.51.100.1", 6000, &mapped_remote));
+    ASSERT_TRUE(QuicAddrFromString("203.0.113.9", 7000, &unknown));
+
+    // Deterministic checks across 0, 1, 2, 3 (overflow), and back to 1 routes.
+    EXPECT_EQ(0, wtf_ice_fast_route_lookup(&binding, &anchor.path.Local, &anchor.path.Remote));
+    ASSERT_EQ(WTF_SUCCESS, wtf_ice_add_route(&anchor));
+    EXPECT_EQ(1, wtf_ice_fast_route_lookup(&binding, &anchor.path.Local, &anchor.path.Remote));
+    EXPECT_EQ(1, wtf_ice_fast_route_lookup(&binding, &mapped_local, &mapped_remote));
+    EXPECT_EQ(0, wtf_ice_fast_route_lookup(&binding, &anchor.path.Local, &unknown));
+
+    ASSERT_EQ(WTF_SUCCESS, wtf_ice_add_route(&second));
+    EXPECT_EQ(1, wtf_ice_fast_route_lookup(&binding, &anchor.path.Local, &anchor.path.Remote));
+    EXPECT_EQ(1, wtf_ice_fast_route_lookup(&binding, &second.path.Local, &second.path.Remote));
+    EXPECT_EQ(0, wtf_ice_fast_route_lookup(&binding, &third.path.Local, &third.path.Remote));
+
+    ASSERT_EQ(WTF_SUCCESS, wtf_ice_add_route(&third));
+    EXPECT_EQ(-1, wtf_ice_fast_route_lookup(&binding, &anchor.path.Local, &anchor.path.Remote));
+    wtf_ice_remove_route(&third);
+    EXPECT_EQ(1, wtf_ice_fast_route_lookup(&binding, &anchor.path.Local, &anchor.path.Remote));
+    EXPECT_EQ(1, wtf_ice_fast_route_lookup(&binding, &second.path.Local, &second.path.Remote));
+    EXPECT_EQ(0, wtf_ice_fast_route_lookup(&binding, &third.path.Local, &third.path.Remote));
+    wtf_ice_remove_route(&second);
+
+    // Concurrent TSan stress: anchor stays installed while second & third churn across fast/map.
+    std::atomic<bool> stop {false};
+    auto lookup_with_fallback = [&](const QUIC_ADDR* local, const QUIC_ADDR* remote) {
+        int fast = wtf_ice_fast_route_lookup(&binding, local, remote);
+        if (fast >= 0) {
+            return fast != 0;
+        }
+        QUIC_ADDR ls, rs;
+        ice_route_key key = {*wtf_ice_normalize_address(local, &ls),
+                             *wtf_ice_normalize_address(remote, &rs)};
+        mtx_lock(&binding.routes_lock);
+        bool found = wtf_ice_find_route(&binding, key) != nullptr;
+        mtx_unlock(&binding.routes_lock);
+        return found;
+    };
+
+    std::thread reader1([&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            ASSERT_TRUE(lookup_with_fallback(&anchor.path.Local, &anchor.path.Remote));
+            ASSERT_TRUE(lookup_with_fallback(&mapped_local, &mapped_remote));
+            ASSERT_FALSE(lookup_with_fallback(&anchor.path.Local, &unknown));
+        }
+    });
+    std::thread reader2([&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            (void)lookup_with_fallback(&second.path.Local, &second.path.Remote);
+            (void)lookup_with_fallback(&third.path.Local, &third.path.Remote);
+        }
+    });
+    for (int i = 0; i < 2000; ++i) {
+        ASSERT_EQ(WTF_SUCCESS, wtf_ice_add_route(&second));
+        ASSERT_EQ(WTF_SUCCESS, wtf_ice_add_route(&third));
+        wtf_ice_remove_route(&second);
+        wtf_ice_remove_route(&third);
+    }
+    stop.store(true, std::memory_order_release);
+    reader1.join();
+    reader2.join();
+
+    wtf_ice_remove_route(&anchor);
+    ice_route_map_cleanup(&binding.routes);
+    mtx_destroy(&binding.routes_lock);
+}
+
 TEST(IceAddressFilter, RejectsLinkLocalLoopbackWildcardAndMulticast)
 {
     auto usable = [](const char* text) {

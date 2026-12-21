@@ -741,11 +741,9 @@ TEST_F(IceConformance, SharedPortAcceptsTwoIndependentPeers)
         length = sizeof(sockaddr_in);
     }
     ASSERT_EQ(1, inet_pton(address_family, address.c_str(), numeric));
-    int temporary = -1;
+    ice_test::socket_handle temporary = ice_test::invalid_socket;
     const unsigned port = bind_ephemeral(local, length, temporary);
-    if (temporary >= 0) {
-        close(temporary);
-    }
+    ice_test::close_socket(temporary);
     ASSERT_NE(0u, port);
 
     auto& first = pair();
@@ -774,6 +772,99 @@ TEST_F(IceConformance, SharedPortAcceptsTwoIndependentPeers)
             && second_watch.state == WTF_SESSION_CONNECTED;
     }));
     EXPECT_EQ(2u, server_watch.validated_ice);
+}
+
+TEST_F(IceConformance, RollingPortRangeWrapsAndExhaustsCleanly)
+{
+    auto try_bind_port = [&](uint16_t port) {
+        sockaddr_storage addr {};
+        addr.ss_family = address_family;
+        socklen_t len = sizeof(sockaddr_in6);
+        void* numeric = &reinterpret_cast<sockaddr_in6*>(&addr)->sin6_addr;
+        if (address_family == AF_INET) {
+            numeric = &reinterpret_cast<sockaddr_in*>(&addr)->sin_addr;
+            reinterpret_cast<sockaddr_in*>(&addr)->sin_port = htons(port);
+            len = sizeof(sockaddr_in);
+        } else {
+            reinterpret_cast<sockaddr_in6*>(&addr)->sin6_port = htons(port);
+        }
+        if (inet_pton(address_family, address.c_str(), numeric) != 1) {
+            return false;
+        }
+        ice_test::socket_handle fd = ice_test::invalid_socket;
+        const unsigned bound = bind_ephemeral(addr, len, fd);
+        ice_test::close_socket(fd);
+        return bound == port;
+    };
+
+    uint16_t base_port = 0;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        sockaddr_storage probe {};
+        probe.ss_family = address_family;
+        socklen_t len = sizeof(sockaddr_in6);
+        void* numeric = &reinterpret_cast<sockaddr_in6*>(&probe)->sin6_addr;
+        if (address_family == AF_INET) {
+            numeric = &reinterpret_cast<sockaddr_in*>(&probe)->sin_addr;
+            len = sizeof(sockaddr_in);
+        }
+        ASSERT_EQ(1, inet_pton(address_family, address.c_str(), numeric));
+        ice_test::socket_handle fd = ice_test::invalid_socket;
+        const unsigned candidate = bind_ephemeral(probe, len, fd);
+        if (candidate > 0 && candidate < UINT16_MAX) {
+            const uint16_t next = static_cast<uint16_t>(candidate + 1);
+            if (try_bind_port(next)) {
+                base_port = static_cast<uint16_t>(candidate);
+                ice_test::close_socket(fd);
+                break;
+            }
+        }
+        ice_test::close_socket(fd);
+    }
+    if (base_port == 0) {
+        GTEST_SKIP() << "Could not reserve two consecutive free UDP ports";
+    }
+    const uint16_t port_min = base_port;
+    const uint16_t port_max = static_cast<uint16_t>(base_port + 1);
+
+    auto& first = pair();
+    auto& second = pair();
+    start(first, client_ctx, port_min, port_max);
+    ASSERT_TRUE(ready(first));
+    start(second, second_ctx, port_min, port_max);
+    ASSERT_TRUE(ready(second));
+
+    uint16_t first_port = 0, second_port = 0;
+    {
+        std::lock_guard guard(bus.mutex);
+        first_port = static_cast<uint16_t>(first.server.candidate_port);
+        second_port = static_cast<uint16_t>(second.server.candidate_port);
+    }
+    EXPECT_NE(first_port, second_port);
+    EXPECT_GE(first_port, port_min);
+    EXPECT_LE(first_port, port_max);
+    EXPECT_GE(second_port, port_min);
+    EXPECT_LE(second_port, port_max);
+
+    auto& exhausted = pair();
+    auto exhausted_cfg = config(exhausted.server, WTF_ICE_CONTROLLED);
+    exhausted_cfg.port_min = port_min;
+    exhausted_cfg.port_max = port_max;
+    ASSERT_EQ(WTF_SUCCESS, wtf_ice_create(server_ctx, &exhausted_cfg, &exhausted.server.ice));
+    ASSERT_EQ(WTF_SUCCESS, wtf_server_attach_ice(server, exhausted.server.ice));
+    EXPECT_EQ(WTF_ERROR_ADDRESS_IN_USE, wtf_ice_start(exhausted.server.ice));
+
+    // Close the first generation and wait for its UDP binding to release, then wrap around.
+    wtf_ice_close(first.client.ice);
+    wtf_ice_close(first.server.ice);
+    ASSERT_TRUE(wait([&] {
+        return first.server.state == WTF_ICE_CLOSED && try_bind_port(first_port);
+    }));
+
+    auto& wrapped = pair();
+    start(wrapped, client_ctx, port_min, port_max);
+    ASSERT_TRUE(ready(wrapped));
+    std::lock_guard guard(bus.mutex);
+    EXPECT_EQ(first_port, wrapped.server.candidate_port);
 }
 
 }  // namespace

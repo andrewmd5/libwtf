@@ -1,6 +1,9 @@
 #ifndef WTF_ICE_PRIVATE_H
 #define WTF_ICE_PRIVATE_H
 
+#ifndef JUICE_STATIC
+    #define JUICE_STATIC 1
+#endif
 #include <juice/juice.h>
 
 #include "conn.h"
@@ -47,6 +50,8 @@ static inline bool ice_route_equal(ice_route_key left, ice_route_key right)
 #define NAME ice_ufrag_map
 #define KEY_TY const char*
 #define VAL_TY wtf_ice_t*
+#define HASH_FN vt_hash_string
+#define CMPR_FN vt_cmpr_string
 #include "verstable.h"
 
 typedef struct {

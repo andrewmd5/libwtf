@@ -14,6 +14,15 @@
 
 #ifdef __APPLE__
     #include <CommonCrypto/CommonHMAC.h>
+#elif defined(_WIN32)
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #include <windows.h>
+    #include <bcrypt.h>
 #else
     #include <openssl/hmac.h>
 #endif
@@ -111,6 +120,19 @@ Digest integrity(Bytes prefix, std::string_view key)
     set_length(prefix, prefix.size() + 4 + digest.size());
 #ifdef __APPLE__
     CCHmac(kCCHmacAlgSHA1, key.data(), key.size(), prefix.data(), prefix.size(), digest.data());
+#elif defined(_WIN32)
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    ASSERT_EQ(0, BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA1_ALGORITHM, nullptr,
+                                             BCRYPT_ALG_HANDLE_HMAC_FLAG));
+    ASSERT_EQ(0,
+              BCryptCreateHash(alg, &hash, nullptr, 0,
+                               reinterpret_cast<PUCHAR>(const_cast<char*>(key.data())),
+                               static_cast<ULONG>(key.size()), 0));
+    ASSERT_EQ(0, BCryptHashData(hash, prefix.data(), static_cast<ULONG>(prefix.size()), 0));
+    ASSERT_EQ(0, BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0));
+    BCryptDestroyHash(hash);
+    BCryptCloseAlgorithmProvider(alg, 0);
 #else
     unsigned size = 0;
     auto* result = HMAC(EVP_sha1(), key.data(), int(key.size()), prefix.data(), prefix.size(),
@@ -271,12 +293,8 @@ class IceWireSpec : public testing::Test {
         wtf_ice_close(ice);
         wtf_context_destroy(context);
         wtf_ice_unref(ice);
-        if (socket_fd >= 0) {
-            close(socket_fd);
-        }
-        if (alternate_fd >= 0) {
-            close(alternate_fd);
-        }
+        ice_test::close_socket(socket_fd);
+        ice_test::close_socket(alternate_fd);
     }
 
     void start(Peer peer = Peer::Ice)
@@ -376,29 +394,32 @@ class IceWireSpec : public testing::Test {
         return receive_from(socket_fd, timeout);
     }
 
-    static std::optional<Datagram> receive_from(int fd, std::chrono::milliseconds timeout)
+    static std::optional<Datagram> receive_from(ice_test::socket_handle fd,
+                                                std::chrono::milliseconds timeout)
     {
-        pollfd ready {fd, POLLIN, 0};
         const auto deadline = Clock::now() + timeout;
-        int status;
+        int status = 0;
+        bool interrupted = false;
         do {
             const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
                 deadline - Clock::now());
-            status = poll(&ready, 1, int(std::max<int64_t>(remaining.count(), 0)));
-        } while (status < 0 && errno == EINTR && Clock::now() < deadline);
+            status = ice_test::poll_readable(fd, int(std::max<int64_t>(remaining.count(), 0)),
+                                             interrupted);
+        } while (status < 0 && interrupted && Clock::now() < deadline);
         if (status == 0) {
             return std::nullopt;
         }
-        if (status < 0 || !(ready.revents & POLLIN)) {
+        if (status < 0) {
             ADD_FAILURE() << "Could not poll the scripted peer's UDP socket";
             return std::nullopt;
         }
 
         Datagram packet;
         packet.bytes.resize(4096);
-        const auto size = recvfrom(fd, packet.bytes.data(), packet.bytes.size(), 0,
-                                   reinterpret_cast<sockaddr*>(&packet.peer), &packet.peer_length);
-        if (size < ssize_t(stun_header_size)) {
+        const auto size = ice_test::recv_datagram(fd, packet.bytes.data(), packet.bytes.size(),
+                                                  reinterpret_cast<sockaddr*>(&packet.peer),
+                                                  &packet.peer_length);
+        if (size < static_cast<ptrdiff_t>(stun_header_size)) {
             ADD_FAILURE() << "Received a truncated STUN header";
             return std::nullopt;
         }
@@ -411,11 +432,12 @@ class IceWireSpec : public testing::Test {
         reply_from(socket_fd, request, bytes);
     }
 
-    static void reply_from(int fd, const Datagram& request, const Bytes& bytes)
+    static void reply_from(ice_test::socket_handle fd, const Datagram& request, const Bytes& bytes)
     {
-        ASSERT_EQ(ssize_t(bytes.size()),
-                  sendto(fd, bytes.data(), bytes.size(), 0,
-                         reinterpret_cast<const sockaddr*>(&request.peer), request.peer_length));
+        ASSERT_EQ(static_cast<ptrdiff_t>(bytes.size()),
+                  ice_test::send_datagram(fd, bytes.data(), bytes.size(),
+                                          reinterpret_cast<const sockaddr*>(&request.peer),
+                                          request.peer_length));
     }
 
     void nominate()
@@ -473,8 +495,8 @@ class IceWireSpec : public testing::Test {
     std::string address;
     int address_family = AF_UNSPEC;
     unsigned port = 0;
-    int socket_fd = -1;
-    int alternate_fd = -1;
+    ice_test::socket_handle socket_fd = ice_test::invalid_socket;
+    ice_test::socket_handle alternate_fd = ice_test::invalid_socket;
     wtf_context_t* context = nullptr;
     wtf_ice_t* ice = nullptr;
     std::vector<wtf_ice_signal_type_t> signal_order;

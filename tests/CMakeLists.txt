@@ -277,13 +277,13 @@ elseif(WTF_ENABLE_COVERAGE)
     )
 endif()
 
-if(WTF_EXPERIMENTAL_ICE AND UNIX)
+if(WTF_EXPERIMENTAL_ICE)
     add_executable(wtf_ice_conformance ice/conformance.cc)
     target_compile_features(wtf_ice_conformance PRIVATE cxx_std_20)
     target_compile_definitions(wtf_ice_conformance PRIVATE
         WTF_TEST_CERT_DIR="${PROJECT_SOURCE_DIR}/certs"
         $<$<BOOL:${WTF_ENABLE_LOGGING}>:WTF_ENABLE_LOGGING>)
-    target_link_libraries(wtf_ice_conformance PRIVATE wtf GTest::gtest_main)
+    target_link_libraries(wtf_ice_conformance PRIVATE wtf GTest::gtest_main ${PLATFORM_LIBS})
     gtest_discover_tests(wtf_ice_conformance TEST_FILTER IceConformance.*
         PROPERTIES LABELS ice TIMEOUT 45)
     gtest_discover_tests(wtf_ice_conformance TEST_FILTER IceApiSpec.*
