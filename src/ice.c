@@ -78,6 +78,7 @@ typedef enum {
 typedef enum {
     ICE_GATHERING_IDLE,
     ICE_GATHERING_RESOLVING_STUN,
+    ICE_GATHERING_OPENING_BINDING,
     ICE_GATHERING_CANDIDATES,
     ICE_GATHERING_COMPLETE
 } ice_gathering_state;
@@ -128,9 +129,13 @@ typedef struct wtf_ice_packet {
     struct wtf_ice_packet* next;
     QUIC_ADDR local;
     QUIC_ADDR remote;
-    uint16_t length;
+    uint32_t length;
+    uint32_t reserved;
     uint8_t bytes[];
 } wtf_ice_packet;
+
+WTF_STATIC_ASSERT(offsetof(wtf_ice_packet, bytes) % 8 == 0,
+                  "wtf_ice_packet.bytes must be 8-byte aligned for STUN attribute reads");
 
 typedef struct {
     QUIC_ADDR address;
@@ -223,6 +228,24 @@ static bool ice_path_probing(ice_path_state attachment)
 static bool ice_path_submitting(ice_path_state attachment)
 {
     return attachment == ICE_PATH_SUBMITTING || attachment == ICE_PATH_CANCEL_SUBMISSION;
+}
+
+static bool ice_gathering_blocked(ice_gathering_state gathering)
+{
+    return gathering == ICE_GATHERING_RESOLVING_STUN
+        || gathering == ICE_GATHERING_OPENING_BINDING;
+}
+
+static bool ice_session_is_active(wtf_session* session)
+{
+    if (!session || atomic_load_explicit(&session->lifecycle, memory_order_acquire)
+            != WTF_LIFECYCLE_LIVE) {
+        return false;
+    }
+    mtx_lock(&session->streams_mutex);
+    bool active = session->state != WTF_SESSION_CLOSED;
+    mtx_unlock(&session->streams_mutex);
+    return active;
 }
 
 static wtf_result_t ice_quic_result(QUIC_STATUS status)
@@ -1047,10 +1070,15 @@ static wtf_result_t ice_open_binding(wtf_ice_t* ice)
         QuicAddrSetFamily(&local, QUIC_ADDRESS_FAMILY_INET6);
     }
 
-    if (ice->config.socket_mode == WTF_ICE_SHARED_SOCKET) {
-        QuicAddrSetPort(&local, ice->config.port_min);
+    wtf_ice_socket_mode_t socket_mode = ice->config.socket_mode;
+    uint16_t port_min = ice->config.port_min;
+    uint16_t port_max = ice->config.port_max;
+    wtf_server* server = ice->server;
+
+    if (socket_mode == WTF_ICE_SHARED_SOCKET) {
+        QuicAddrSetPort(&local, port_min);
         for (wtf_ice_binding* it = runtime->bindings; it; it = it->next) {
-            if (it->socket_mode == WTF_ICE_SHARED_SOCKET && it->server == ice->server
+            if (it->socket_mode == WTF_ICE_SHARED_SOCKET && it->server == server
                 && QuicAddrCompare(&it->configured_address, &local)) {
                 ice_use_binding(ice, it);
                 return WTF_SUCCESS;
@@ -1075,32 +1103,60 @@ static wtf_result_t ice_open_binding(wtf_ice_t* ice)
     ice_route_map_init(&binding->routes);
     binding->runtime = runtime;
     binding->packet_tail = &binding->first_packet;
-    binding->server = ice->server;
+    binding->server = server;
     binding->configured_address = local;
-    binding->socket_mode = ice->config.socket_mode;
+    binding->socket_mode = socket_mode;
+
+    // Open sockets and MsQuic listeners outside runtime->lock to avoid inverting locks
+    // with MsQuic worker callbacks (and ListenerClose waiting on MsQuic's worker thread).
+    ice->gathering = ICE_GATHERING_OPENING_BINDING;
+    mtx_unlock(&runtime->lock);
+
     QUIC_STATUS status = QUIC_STATUS_ADDRESS_IN_USE;
-    for (uint32_t port = ice->config.port_min; port <= ice->config.port_max; ++port) {
+    for (uint32_t port = port_min; port <= port_max; ++port) {
         QuicAddrSetPort(&local, (uint16_t)port);
-        status = runtime->quic.Open(&local, ice->server != NULL, ice_receive, binding,
-                                    &binding->quic);
+        status = runtime->quic.Open(&local, server != NULL, ice_receive, binding, &binding->quic);
         if (status != QUIC_STATUS_ADDRESS_IN_USE) {
             break;
         }
     }
     if (QUIC_FAILED(status)) {
+        ice_route_map_cleanup(&binding->routes);
         mtx_destroy(&binding->packets_lock);
         mtx_destroy(&binding->routes_lock);
         free(binding);
+        mtx_lock(&runtime->lock);
         return ice_quic_result(status);
     }
 
     runtime->quic.GetAddress(binding->quic, &binding->address);
-    if (ice->server) {
-        status = wtf_ice_listener_start(ice->server, binding, binding->quic, &binding->address,
+    if (server) {
+        status = wtf_ice_listener_start(server, binding, binding->quic, &binding->address,
                                         &binding->listener);
         if (QUIC_FAILED(status)) {
             ice_release_binding(binding);
+            mtx_lock(&runtime->lock);
             return ice_quic_result(status);
+        }
+    }
+
+    mtx_lock(&runtime->lock);
+    if (ice_terminal(ice)) {
+        mtx_unlock(&runtime->lock);
+        ice_release_binding(binding);
+        mtx_lock(&runtime->lock);
+        return WTF_ERROR_INVALID_STATE;
+    }
+    if (socket_mode == WTF_ICE_SHARED_SOCKET) {
+        for (wtf_ice_binding* it = runtime->bindings; it; it = it->next) {
+            if (it->socket_mode == WTF_ICE_SHARED_SOCKET && it->server == server
+                && QuicAddrCompare(&it->configured_address, &binding->configured_address)) {
+                ice_use_binding(ice, it);
+                mtx_unlock(&runtime->lock);
+                ice_release_binding(binding);
+                mtx_lock(&runtime->lock);
+                return WTF_SUCCESS;
+            }
         }
     }
     binding->next = runtime->bindings;
@@ -1309,13 +1365,14 @@ static int ice_worker(void* arg)
     mtx_lock(&runtime->lock);
     for (;;) {
         unsigned dropped_stun = atomic_load_explicit(&runtime->dropped_stun, memory_order_relaxed);
-        if ((dropped_stun && !reported_stun_drops) || runtime->dropped_events) {
+        if (dropped_stun != reported_stun_drops || runtime->dropped_events) {
+            unsigned new_stun_drops = dropped_stun - reported_stun_drops;
             unsigned dropped_events = runtime->dropped_events;
             runtime->dropped_events = 0;
             mtx_unlock(&runtime->lock);
-            if (dropped_stun && !reported_stun_drops) {
+            if (new_stun_drops) {
                 WTF_LOG_WARN(runtime->context, "ice",
-                             "ICE discarded %u STUN packets under queue pressure", dropped_stun);
+                             "ICE discarded %u STUN packets under queue pressure", new_stun_drops);
                 reported_stun_drops = dropped_stun;
             }
             if (dropped_events) {
@@ -1353,13 +1410,15 @@ static int ice_worker(void* arg)
         while (*slot) {
             wtf_ice_t* ice = *slot;
             if (ice_process_migration(ice)) {
+                now = juice_external_now();
                 slot = &runtime->agents;
                 continue;
             }
-            if (ice_terminal(ice) && ice->gathering != ICE_GATHERING_RESOLVING_STUN
+            if (ice_terminal(ice) && !ice_gathering_blocked(ice->gathering)
                 && ice->attachment != ICE_PATH_BINDING && !ice_path_submitting(ice->attachment)
                 && !ice_path_probing(ice->attachment)) {
                 ice_destroy_generation(runtime, slot);
+                now = juice_external_now();
                 slot = &runtime->agents;
                 continue;
             }
@@ -1595,6 +1654,12 @@ wtf_result_t wtf_ice_start(wtf_ice_t* ice)
     }
     if (!ice->binding) {
         result = ice_open_binding(ice);
+        ice->gathering = ICE_GATHERING_CANDIDATES;
+        if (ice_terminal(ice)) {
+            result = WTF_ERROR_INVALID_STATE;
+            ice_finish_gathering(ice);
+            goto done;
+        }
     }
     if (result != WTF_SUCCESS) {
         ice_fail(ice, WTF_ICE_FAILURE_BINDING, result,
@@ -1820,8 +1885,9 @@ QUIC_STATUS wtf_ice_client_path(wtf_client* client, wtf_connection* conn, uint16
     QUIC_WTF_ICE_PATH path = ice->path;
     *port = QuicAddrGetPort(&path.Remote);
     mtx_unlock(&runtime->lock);
-    QUIC_STATUS status = runtime->context->quic_api->SetParam(
-        conn->quic_connection, QUIC_PARAM_CONN_WTF_ICE_PATH, sizeof(path), &path);
+    uint32_t size = sizeof(path);
+    QUIC_STATUS status = wtf_connection_transport(
+        conn, WTF_TRANSPORT_SET_PARAM, QUIC_PARAM_CONN_WTF_ICE_PATH, &size, &path);
     mtx_lock(&runtime->lock);
     ice->attachment = ICE_PATH_UNATTACHED;
     if (ice->connection == conn) {
@@ -1977,6 +2043,9 @@ wtf_result_t wtf_session_prepare_ice_migration(wtf_session_t* session,
         return WTF_ERROR_INVALID_PARAMETER;
     }
     *out = NULL;
+    if (!ice_session_is_active(session)) {
+        return WTF_ERROR_INVALID_STATE;
+    }
     wtf_connection* conn = session->connection;
     if ((conn->role == WTF_ENDPOINT_SERVER) != (config->role == WTF_ICE_CONTROLLED)) {
         return WTF_ERROR_INVALID_PARAMETER;
@@ -1989,11 +2058,18 @@ wtf_result_t wtf_session_prepare_ice_migration(wtf_session_t* session,
     }
 
     struct wtf_ice_runtime* runtime = next->runtime;
+    wtf_server* server = conn->role == WTF_ENDPOINT_SERVER ? conn->server : NULL;
+    if (server) {
+        mtx_lock(&server->mutex);
+    }
     mtx_lock(&runtime->lock);
-    if (!conn->ice || conn->ice_replacement || conn->ice->state != WTF_ICE_COMPLETED
-        || conn->ice->attachment != ICE_PATH_ACTIVE) {
+    if ((server && server->state != WTF_SERVER_LISTENING) || !conn->ice || conn->ice_replacement
+        || conn->ice->state != WTF_ICE_COMPLETED || conn->ice->attachment != ICE_PATH_ACTIVE) {
         ice_mark_closed(next);
         mtx_unlock(&runtime->lock);
+        if (server) {
+            mtx_unlock(&server->mutex);
+        }
         wtf_ice_unref(next);
         return WTF_ERROR_INVALID_STATE;
     }
@@ -2003,14 +2079,17 @@ wtf_result_t wtf_session_prepare_ice_migration(wtf_session_t* session,
             || !QuicAddrCompareIp(&requested, &conn->ice->path.Local)) {
             ice_mark_closed(next);
             mtx_unlock(&runtime->lock);
+            if (server) {
+                mtx_unlock(&server->mutex);
+            }
             wtf_ice_unref(next);
             return WTF_ERROR_INVALID_PARAMETER;
         }
     }
     next->connection = conn;
     next->attachment = ICE_PATH_PREPARED;
-    if (conn->role == WTF_ENDPOINT_SERVER) {
-        next->server = conn->server;
+    if (server) {
+        next->server = server;
         next->fixed_source = conn->ice->path.Local;
         ice_use_binding(next, conn->ice->binding);
     } else {
@@ -2019,6 +2098,9 @@ wtf_result_t wtf_session_prepare_ice_migration(wtf_session_t* session,
     }
     conn->ice_replacement = next;
     mtx_unlock(&runtime->lock);
+    if (server) {
+        mtx_unlock(&server->mutex);
+    }
     *out = next;
     return WTF_SUCCESS;
 }
@@ -2166,6 +2248,9 @@ wtf_result_t wtf_session_get_ice_path(wtf_session_t* session, wtf_ice_pair_info_
     if (!session || !pair) {
         return WTF_ERROR_INVALID_PARAMETER;
     }
+    if (!ice_session_is_active(session)) {
+        return WTF_ERROR_NOT_FOUND;
+    }
     wtf_connection* conn = session->connection;
     if (!conn) {
         return WTF_ERROR_NOT_FOUND;
@@ -2234,6 +2319,9 @@ wtf_result_t wtf_session_get_local_interface(wtf_session_t* session, wtf_interfa
 {
     if (!session || !info) {
         return WTF_ERROR_INVALID_PARAMETER;
+    }
+    if (!ice_session_is_active(session)) {
+        return WTF_ERROR_INVALID_STATE;
     }
     wtf_connection* conn = session->connection;
     if (!conn) {

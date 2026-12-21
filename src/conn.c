@@ -509,16 +509,13 @@ void wtf_connection_close_transport(wtf_connection* conn, bool shutdown)
 QUIC_STATUS wtf_connection_transport(wtf_connection* conn, wtf_transport_operation operation,
     uint32_t param, uint32_t* size, void* buffer)
 {
-    mtx_lock(&conn->transport_mutex);
-    HQUIC handle = conn->quic_connection;
-    if (!handle || conn->transport_state != WTF_TRANSPORT_OPEN) {
-        mtx_unlock(&conn->transport_mutex);
+    HQUIC handle = NULL;
+    const QUIC_API_TABLE* api = NULL;
+    bool pinned = false;
+    if (!wtf_connection_pin_transport(conn, &handle, &api, &pinned) || !handle) {
+        wtf_connection_unpin_transport(conn, api ? api->ConnectionClose : NULL, pinned);
         return QUIC_STATUS_INVALID_STATE;
     }
-    const QUIC_API_TABLE* api = conn->context->quic_api;
-    QUIC_CONNECTION_CLOSE_FN close = api->ConnectionClose;
-    conn->transport_readers++;
-    mtx_unlock(&conn->transport_mutex);
 
     // GetParam can wait for a worker that is delivering SHUTDOWN_COMPLETE.
     // Pin the handle across the call without holding the mutex.
@@ -536,20 +533,18 @@ QUIC_STATUS wtf_connection_transport(wtf_connection* conn, wtf_transport_operati
             break;
     }
 
-    HQUIC deferred = NULL;
-    mtx_lock(&conn->transport_mutex);
-    if (--conn->transport_readers == 0) {
-        deferred = conn->deferred_transport_close;
-        conn->deferred_transport_close = NULL;
-        cnd_broadcast(&conn->transport_idle);
-    }
-    mtx_unlock(&conn->transport_mutex);
-    if (deferred) {
-        close(deferred);
-        wtf_connection_finish_transport_close(conn);
-    }
-
+    wtf_connection_unpin_transport(conn, api->ConnectionClose, pinned);
     return status;
+}
+
+static void wtf_connection_set_peer_address(wtf_connection* conn, const QUIC_ADDR* address)
+{
+    if (!conn || !address) {
+        return;
+    }
+    mtx_lock(&conn->transport_mutex);
+    conn->peer_address = *address;
+    mtx_unlock(&conn->transport_mutex);
 }
 
 wtf_result_t wtf_connection_get_statistics(wtf_connection* conn, QUIC_STATISTICS_V2* stats,
@@ -574,9 +569,12 @@ QUIC_STATUS QUIC_API wtf_connection_callback(HQUIC Connection, void* Context,
 
     switch (Event->Type) {
         case QUIC_CONNECTION_EVENT_CONNECTED: {
-            uint32_t address_size = sizeof(conn->peer_address);
-            conn->context->quic_api->GetParam(Connection, QUIC_PARAM_CONN_REMOTE_ADDRESS,
-                &address_size, &conn->peer_address);
+            QUIC_ADDR peer_address = {0};
+            uint32_t address_size = sizeof(peer_address);
+            if (QUIC_SUCCEEDED(conn->context->quic_api->GetParam(
+                    Connection, QUIC_PARAM_CONN_REMOTE_ADDRESS, &address_size, &peer_address))) {
+                wtf_connection_set_peer_address(conn, &peer_address);
+            }
             WTF_LOG_INFO(conn->context, "conn",
                          "Connection established - starting HTTP/3 handshake");
 
@@ -836,22 +834,27 @@ QUIC_STATUS QUIC_API wtf_connection_callback(HQUIC Connection, void* Context,
             return QUIC_STATUS_SUCCESS;
         }
 
+        case QUIC_CONNECTION_EVENT_PEER_ADDRESS_CHANGED:
+            wtf_connection_set_peer_address(conn, Event->PEER_ADDRESS_CHANGED.Address);
+#ifdef WTF_EXPERIMENTAL_ICE
+            wtf_ice_peer_address_changed(conn, Event->PEER_ADDRESS_CHANGED.Address);
+#endif
+            return QUIC_STATUS_SUCCESS;
+
 #ifdef WTF_EXPERIMENTAL_ICE
         case QUIC_CONNECTION_EVENT_WTF_ICE_MIGRATION_COMPLETE:
             wtf_ice_migration_completed(conn, Event->WTF_ICE_MIGRATION_COMPLETE.Status);
-            return QUIC_STATUS_SUCCESS;
-
-        case QUIC_CONNECTION_EVENT_PEER_ADDRESS_CHANGED:
-            conn->peer_address = *Event->PEER_ADDRESS_CHANGED.Address;
-            wtf_ice_peer_address_changed(conn, &conn->peer_address);
             return QUIC_STATUS_SUCCESS;
 #endif
 
         case QUIC_CONNECTION_EVENT_DATAGRAM_STATE_CHANGED: {
 #ifdef WTF_QUIC_BACKEND_NETWORK
-            uint32_t address_size = sizeof(conn->peer_address);
-            conn->context->quic_api->GetParam(Connection, QUIC_PARAM_CONN_REMOTE_ADDRESS,
-                &address_size, &conn->peer_address);
+            QUIC_ADDR peer_address = {0};
+            uint32_t address_size = sizeof(peer_address);
+            if (QUIC_SUCCEEDED(conn->context->quic_api->GetParam(
+                    Connection, QUIC_PARAM_CONN_REMOTE_ADDRESS, &address_size, &peer_address))) {
+                wtf_connection_set_peer_address(conn, &peer_address);
+            }
 #endif
             wtf_datagram_availability_t send_state = Event->DATAGRAM_STATE_CHANGED.SendEnabled
                 ? WTF_DATAGRAM_AVAILABLE

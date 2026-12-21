@@ -50,11 +50,13 @@ void wtf_ice_classify_interface(const QUIC_ADDR* local, wtf_interface_info_t* in
             for (IP_ADAPTER_UNICAST_ADDRESS* item = adapter->FirstUnicastAddress; item;
                  item = item->Next) {
                 const SOCKADDR* address = item->Address.lpSockaddr;
-                if (address->sa_family != QuicAddrGetFamily(local)) {
+                if (address->sa_family != QuicAddrGetFamily(local)
+                    || item->Address.iSockaddrLength <= 0
+                    || (size_t)item->Address.iSockaddrLength > sizeof(candidate)) {
                     continue;
                 }
                 QUIC_ADDR candidate = {0};
-                memcpy(&candidate, address, item->Address.iSockaddrLength);
+                memcpy(&candidate, address, (size_t)item->Address.iSockaddrLength);
                 if (!QuicAddrCompareIp(&candidate, local)) {
                     continue;
                 }
