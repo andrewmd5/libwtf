@@ -1999,10 +1999,7 @@ inline void IceGatheringErrorCallback(
     state->handlers.on_gathering_error(state->context->BorrowIce(ice), error);
 }
 
-inline bool ValidIceOptions(const IceOptions& options, const IceHandlers& handlers) noexcept {
-    if (!handlers.on_signal) {
-        return false;
-    }
+inline bool ValidIceOptions(const IceOptions& options) noexcept {
     if (options.stun_port && *options.stun_port == 0) {
         return false;
     }
@@ -2025,7 +2022,7 @@ Result<Ice> CreateIceImpl(
     IceHandlers handlers,
     CreateFn&& create
 ) {
-    if (!ValidIceOptions(options, handlers)) {
+    if (!ValidIceOptions(options)) {
         return std::unexpected(Error{
             .code = WTF_ERROR_INVALID_PARAMETER,
         });
@@ -2048,7 +2045,7 @@ Result<Ice> CreateIceImpl(
         .port_max = options.port_max,
         .stun_host = options.stun_host ? options.stun_host->c_str() : nullptr,
         .stun_port = options.stun_port.value_or(0),
-        .on_signal = IceSignalCallback,
+        .on_signal = state->handlers.on_signal ? IceSignalCallback : nullptr,
         .on_state = IceStateCallback,
         .user_context = state.get(),
         .interface_rules = rules.empty() ? nullptr : rules.data(),
@@ -2909,7 +2906,14 @@ class Client {
         const ClientOptions& options,
         SessionHandlers handlers = {}
     ) {
-        return CreateImpl(context, options, std::move(handlers), nullptr);
+        return CreateImpl(
+            context,
+            options,
+            std::move(handlers),
+            [](wtf_context_t* native_ctx, const wtf_client_config_t* config, wtf_client_t** out) noexcept {
+                return wtf_client_create(native_ctx, config, out);
+            }
+        );
     }
 #ifdef WTF_EXPERIMENTAL_ICE
     //! Configure a client that dials over a nominated ICE generation.
@@ -2919,12 +2923,18 @@ class Client {
         IceView ice,
         SessionHandlers handlers = {}
     ) {
-        if (!ice) {
-            return std::unexpected(Error{
-                .code = WTF_ERROR_INVALID_PARAMETER,
-            });
-        }
-        return CreateImpl(context, options, std::move(handlers), ice.native_handle());
+        return CreateImpl(
+            context,
+            options,
+            std::move(handlers),
+            [native_ice = ice.native_handle()](
+                wtf_context_t* native_ctx,
+                const wtf_client_config_t* config,
+                wtf_client_t** out
+            ) noexcept {
+                return wtf_client_create_ice(native_ctx, config, native_ice, out);
+            }
+        );
     }
     //! @copydoc CreateIce(const Context&, const ClientOptions&, IceView, SessionHandlers)
     [[nodiscard]] static Result<Client> CreateIce(
@@ -2997,11 +3007,12 @@ class Client {
     }
 
   private:
+    template <typename CreateFn>
     static Result<Client> CreateImpl(
         const Context& context,
         const ClientOptions& options,
         SessionHandlers handlers,
-        wtf_ice_t* ice
+        CreateFn&& create
     ) {
         if (!context || !internal::ValidTransportOptions(options.transport)) {
             return std::unexpected(Error{
@@ -3056,17 +3067,7 @@ class Client {
         }
         internal::ApplyTransportOptions(options.transport, config);
         wtf_client_t* handle = nullptr;
-        wtf_result_t result = WTF_SUCCESS;
-#ifdef WTF_EXPERIMENTAL_ICE
-        if (ice != nullptr) {
-            result = wtf_client_create_ice(context.native_handle(), &config, ice, &handle);
-        } else {
-            result = wtf_client_create(context.native_handle(), &config, &handle);
-        }
-#else
-        static_cast<void>(ice);
-        result = wtf_client_create(context.native_handle(), &config, &handle);
-#endif
+        auto result = create(context.native_handle(), &config, &handle);
         if (result != WTF_SUCCESS) {
             return std::unexpected(Error{
                 .code = result,
