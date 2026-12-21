@@ -1,7 +1,8 @@
 diff --git a/src/core/binding.c b/src/core/binding.c
+index 0c6f10182..fd110a35e 100644
 --- a/src/core/binding.c
 +++ b/src/core/binding.c
-@@ -61,6 +61,16 @@
+@@ -61,6 +61,16 @@ QuicBindingInitialize(
  
      Binding->RefCount = 0; // No refs until it's added to the library's list
      Binding->Exclusive = !(UdpConfig->Flags & CXPLAT_SOCKET_FLAG_SHARE);
@@ -18,7 +19,7 @@ diff --git a/src/core/binding.c b/src/core/binding.c
      Binding->ServerOwned = !!(UdpConfig->Flags & CXPLAT_SOCKET_SERVER_OWNED);
      Binding->Connected = UdpConfig->RemoteAddress == NULL ? FALSE : TRUE;
      Binding->Partitioned = !!(UdpConfig->Flags & CXPLAT_SOCKET_FLAG_PARTITIONED);
-@@ -1531,6 +1541,17 @@
+@@ -1531,6 +1541,17 @@ QuicBindingDeliverPackets(
                  Packets->SourceCid);
      }
  
@@ -36,7 +37,7 @@ diff --git a/src/core/binding.c b/src/core/binding.c
      if (Connection == NULL) {
  
          //
-@@ -1701,6 +1722,26 @@
+@@ -1701,6 +1722,26 @@ QuicBindingReceive(
          //
          DatagramChain = Datagram->Next;
          Datagram->Next = NULL;
@@ -63,7 +64,7 @@ diff --git a/src/core/binding.c b/src/core/binding.c
  
          QUIC_RX_PACKET* Packet = (QUIC_RX_PACKET*)Datagram;
          Packet->PacketId =
-@@ -1911,3 +1952,65 @@
+@@ -1911,3 +1952,65 @@ QuicBindingHandleDosModeStateChange(
      }
      CxPlatDispatchRwLockReleaseShared(&Binding->RwLock, PrevIrql);
  }
@@ -130,9 +131,10 @@ diff --git a/src/core/binding.c b/src/core/binding.c
 +}
 +#endif
 diff --git a/src/core/binding.h b/src/core/binding.h
+index d2e564582..20ec3377a 100644
 --- a/src/core/binding.h
 +++ b/src/core/binding.h
-@@ -184,6 +184,13 @@
+@@ -184,6 +184,13 @@ typedef enum QUIC_BINDING_LOOKUP_TYPE {
  // remote IP address.
  //
  typedef struct QUIC_BINDING {
@@ -146,7 +148,7 @@ diff --git a/src/core/binding.h b/src/core/binding.h
  
      //
      // The link in the library's global list of bindings.
-@@ -567,3 +574,14 @@
+@@ -567,3 +574,14 @@ QuicRetryTokenDecrypt(
      CxPlatDispatchLockRelease(&Partition->StatelessRetryKeysLock);
      return QUIC_SUCCEEDED(Status);
  }
@@ -162,9 +164,10 @@ diff --git a/src/core/binding.h b/src/core/binding.h
 +                      const uint8_t*, uint16_t);
 +#endif
 diff --git a/src/core/connection.c b/src/core/connection.c
+index 0f917cf86..27f5945fd 100644
 --- a/src/core/connection.c
 +++ b/src/core/connection.c
-@@ -304,7 +304,35 @@
+@@ -304,6 +304,33 @@ Error:
      return Status;
  }
  
@@ -179,9 +182,7 @@ diff --git a/src/core/connection.c b/src/core/connection.c
 +    (void)QuicConnIndicateEvent(Connection, &Event);
 +}
 +
-+#endif
- _IRQL_requires_max_(DISPATCH_LEVEL)
-+#ifdef WTF_EXPERIMENTAL_ICE
++_IRQL_requires_max_(DISPATCH_LEVEL)
 +static void
 +QuicWtfIceReleaseProbe(QUIC_CONNECTION* Connection)
 +{
@@ -197,10 +198,10 @@ diff --git a/src/core/connection.c b/src/core/connection.c
 +}
 +
 +#endif
+ _IRQL_requires_max_(DISPATCH_LEVEL)
  void
  QuicConnFree(
-     _In_ __drv_freesMem(Mem) QUIC_CONNECTION* Connection
-@@ -323,6 +351,13 @@
+@@ -323,6 +350,13 @@ QuicConnFree(
      }
      CXPLAT_TEL_ASSERT(Connection->SourceCids.Next == NULL);
      CXPLAT_TEL_ASSERT(CxPlatListIsEmpty(&Connection->Streams.ClosedStreams));
@@ -214,7 +215,7 @@ diff --git a/src/core/connection.c b/src/core/connection.c
      QuicRangeUninitialize(&Connection->DecodedAckRanges);
      QuicCryptoUninitialize(&Connection->Crypto);
      QuicLossDetectionUninitialize(&Connection->LossDetection);
-@@ -1950,10 +1985,20 @@
+@@ -1950,10 +1984,20 @@ QuicConnStart(
      //
      // Get the binding for the current local & remote addresses.
      //
@@ -235,7 +236,7 @@ diff --git a/src/core/connection.c b/src/core/connection.c
      if (QUIC_FAILED(Status)) {
          goto Exit;
      }
-@@ -1996,7 +2041,15 @@
+@@ -1996,7 +2040,15 @@ QuicConnStart(
      }
  
      Connection->State.LocalAddressSet = TRUE;
@@ -251,17 +252,18 @@ diff --git a/src/core/connection.c b/src/core/connection.c
      QuicTraceEvent(
          ConnLocalAddrAdded,
          "[conn][%p] New Local IP: %!ADDR!",
-@@ -5309,6 +5362,9 @@
+@@ -5309,6 +5361,10 @@ QuicConnRecvFrames(
                  QUIC_PATH* TempPath = &Connection->Paths[i];
                  if (!TempPath->IsPeerValidated &&
                      TempPath->PathValidationStartTime != 0 &&
 +#ifdef WTF_EXPERIMENTAL_ICE
-+                    (!Connection->Paths[0].Binding->WtfIceEnabled || TempPath == Path) &&
++                    (Connection->Paths[0].Binding == NULL ||
++                     !Connection->Paths[0].Binding->WtfIceEnabled || TempPath == Path) &&
 +#endif
                      !memcmp(Frame.Data, TempPath->Challenge, sizeof(Frame.Data))) {
                      QuicPerfCounterIncrement(
                          Connection->Partition, QUIC_PERF_COUNTER_PATH_VALIDATED);
-@@ -5681,6 +5737,39 @@
+@@ -5681,6 +5737,39 @@ QuicConnRecvPostProcessing(
          } else {
              (*Path)->InitiatedCidUpdate = FALSE;
          }
@@ -301,7 +303,7 @@ diff --git a/src/core/connection.c b/src/core/connection.c
      }
  
      if (Packet->HasNonProbingFrame &&
-@@ -6457,6 +6546,12 @@
+@@ -6457,6 +6546,12 @@ QuicConnProcessPathValidationTimerOperation(
              Connection,
              Path->ID);
          QuicPerfCounterIncrement(Connection->Partition, QUIC_PERF_COUNTER_PATH_FAILURE);
@@ -314,7 +316,7 @@ diff --git a/src/core/connection.c b/src/core/connection.c
          if (QuicPathRemove(Connection, i)) {
              //
              // Do not increase i: paths have been shifted with the removal.
-@@ -6517,6 +6612,91 @@
+@@ -6517,6 +6612,91 @@ QuicConnParamSet(
      QUIC_SETTINGS_INTERNAL InternalSettings = {0};
  
      switch (Param) {
@@ -407,36 +409,27 @@ diff --git a/src/core/connection.c b/src/core/connection.c
      case QUIC_PARAM_CONN_LOCAL_ADDRESS: {
  
 diff --git a/src/core/connection.h b/src/core/connection.h
+index a21daf148..0a874c3c3 100644
 --- a/src/core/connection.h
 +++ b/src/core/connection.h
-@@ -329,11 +329,22 @@
- //        thread.
- //
- typedef struct QUIC_CONNECTION {
--
-+#ifdef WTF_EXPERIMENTAL_ICE
-+#else
-+
-+#endif
- #ifdef __cplusplus
-     struct QUIC_HANDLE _;
+@@ -335,6 +335,12 @@ typedef struct QUIC_CONNECTION {
  #else
      struct QUIC_HANDLE;
-+#endif
+ #endif
 +#ifdef WTF_EXPERIMENTAL_ICE
 +    QUIC_WTF_ICE_PATH WtfIcePath;
 +    QUIC_WTF_ICE_BINDING WtfIcePendingBinding;
 +    uint8_t WtfIceProbePathId;
 +    BOOLEAN WtfIceEnabled;
-+
-+
- #endif
++#endif
  
      //
+     // Link into the registrations's list of connections.
 diff --git a/src/core/library.c b/src/core/library.c
+index 03345ca6b..9420b3c1e 100644
 --- a/src/core/library.c
 +++ b/src/core/library.c
-@@ -1556,6 +1556,25 @@
+@@ -1556,6 +1556,25 @@ QuicLibraryGetGlobalParam(
      CXPLAT_DBG_ASSERT(MsQuicLib.Loaded);
  
      switch (Param) {
@@ -462,7 +455,7 @@ diff --git a/src/core/library.c b/src/core/library.c
      case QUIC_PARAM_GLOBAL_RETRY_MEMORY_PERCENT:
  
          if (*BufferLength < sizeof(MsQuicLib.Settings.RetryMemoryLimit)) {
-@@ -2402,6 +2421,9 @@
+@@ -2402,6 +2421,9 @@ QuicLibraryGetBinding(
      const BOOLEAN PortUnspecified =
          UdpConfig->LocalAddress == NULL || QuicAddrGetPort(UdpConfig->LocalAddress) == 0;
      const BOOLEAN ShareBinding = !!(UdpConfig->Flags & CXPLAT_SOCKET_FLAG_SHARE);
@@ -472,7 +465,7 @@ diff --git a/src/core/library.c b/src/core/library.c
      const BOOLEAN ServerOwned = !!(UdpConfig->Flags & CXPLAT_SOCKET_SERVER_OWNED);
      const BOOLEAN Partitioned = !!(UdpConfig->Flags & CXPLAT_SOCKET_FLAG_PARTITIONED);
      const BOOLEAN EnableQtip = !!(UdpConfig->Flags & CXPLAT_SOCKET_FLAG_QTIP);
-@@ -2438,7 +2460,11 @@
+@@ -2438,7 +2460,11 @@ SharedEphemeralRetry:
      Binding =
          QuicLibraryLookupBinding(UdpConfig);
      if (Binding != NULL) {
@@ -484,7 +477,7 @@ diff --git a/src/core/library.c b/src/core/library.c
              (ServerOwned != Binding->ServerOwned) ||
              (Partitioned != Binding->Partitioned) ||
              (Partitioned && UdpConfig->PartitionIndex != Binding->PartitionIndex) ||
-@@ -2541,7 +2567,11 @@
+@@ -2541,7 +2567,11 @@ NewBinding:
      }
  
      if (Binding != NULL) {
@@ -496,7 +489,7 @@ diff --git a/src/core/library.c b/src/core/library.c
              //
              // Another thread got the binding first, but it's not exclusive,
              // and it's not what should be a new ephemeral port.
-@@ -2593,7 +2623,11 @@
+@@ -2593,7 +2623,11 @@ NewBinding:
              Status = QUIC_STATUS_INTERNAL_ERROR;
  #endif // QUIC_SHARED_EPHEMERAL_WORKAROUND
  
@@ -509,9 +502,10 @@ diff --git a/src/core/library.c b/src/core/library.c
                  BindingError,
                  "[bind][%p] ERROR, %s.",
 diff --git a/src/core/listener.c b/src/core/listener.c
+index 15ec8a9c5..6dfe50d07 100644
 --- a/src/core/listener.c
 +++ b/src/core/listener.c
-@@ -358,10 +358,24 @@
+@@ -358,10 +358,24 @@ MsQuicListenerStart(
      }
  
      CXPLAT_TEL_ASSERT(Listener->Binding == NULL);
@@ -536,7 +530,7 @@ diff --git a/src/core/listener.c b/src/core/listener.c
      if (QUIC_FAILED(Status)) {
          QuicTraceEvent(
              ListenerErrorStatus,
-@@ -862,6 +876,19 @@
+@@ -862,6 +876,19 @@ QuicListenerParamSet(
          const void* Buffer
      )
  {
@@ -556,46 +550,25 @@ diff --git a/src/core/listener.c b/src/core/listener.c
      if (Param == QUIC_PARAM_LISTENER_CIBIR_ID) {
          if (BufferLength > QUIC_MAX_CIBIR_LENGTH + 1) {
              return QUIC_STATUS_INVALID_PARAMETER;
-@@ -948,7 +975,10 @@
-     QUIC_STATUS Status;
- 
-     switch (Param) {
--
-+#ifdef WTF_EXPERIMENTAL_ICE
-+#else
-+
-+#endif
-     case QUIC_PARAM_LISTENER_LOCAL_ADDRESS:
- 
-         if (*BufferLength < sizeof(QUIC_ADDR)) {
 diff --git a/src/core/listener.h b/src/core/listener.h
+index 6b4f7a1ac..d67ad5ca3 100644
 --- a/src/core/listener.h
 +++ b/src/core/listener.h
-@@ -9,12 +9,19 @@
- // Represents the Listener specific state.
- //
- typedef struct QUIC_LISTENER {
--
-+#ifdef WTF_EXPERIMENTAL_ICE
-+#else
-+
-+#endif
- #ifdef __cplusplus
-     struct QUIC_HANDLE _;
+@@ -15,6 +15,9 @@ typedef struct QUIC_LISTENER {
  #else
      struct QUIC_HANDLE;
  #endif
 +#ifdef WTF_EXPERIMENTAL_ICE
 +    QUIC_WTF_ICE_BINDING WtfIceBinding;
-+
 +#endif
  
      //
      // Indicates the listener is listening on a wildcard address (v4/v6/both).
 diff --git a/src/core/path.c b/src/core/path.c
+index af5246cca..91c3911d9 100644
 --- a/src/core/path.c
 +++ b/src/core/path.c
-@@ -263,6 +263,14 @@
+@@ -263,6 +263,14 @@ QuicConnGetPathForPacket(
          return &Connection->Paths[i];
      }
  
@@ -611,26 +584,29 @@ diff --git a/src/core/path.c b/src/core/path.c
          //
          // See if any old paths share the same remote address, and is just a rebind.
 diff --git a/src/core/send.c b/src/core/send.c
+index 1d9fca8f7..a836b092e 100644
 --- a/src/core/send.c
 +++ b/src/core/send.c
-@@ -615,6 +615,11 @@
+@@ -615,6 +615,12 @@ QuicSendWriteFrames(
          uint8_t i;
          for (i = 0; i < Connection->PathsCount; ++i) {
              QUIC_PATH* TempPath = &Connection->Paths[i];
 +#ifdef WTF_EXPERIMENTAL_ICE
-+            if (Connection->Paths[0].Binding->WtfIceEnabled && !TempPath->IsActive) {
++            if (Connection->Paths[0].Binding != NULL &&
++                Connection->Paths[0].Binding->WtfIceEnabled && !TempPath->IsActive) {
 +                continue; // Sent separately on the path that received the challenge.
 +            }
 +#endif
              if (!TempPath->SendResponse) {
                  continue;
              }
-@@ -1107,6 +1112,43 @@
+@@ -1107,6 +1113,45 @@ CxPlatIsRouteReady(
  // This function sends a path challenge frame out on all paths that currently
  // need one sent.
  //
 +#ifdef WTF_EXPERIMENTAL_ICE
 +// RFC 9000 section 8.2.2 requires replying on the challenged path.
++_IRQL_requires_max_(PASSIVE_LEVEL)
 +static void
 +QuicWtfIceSendPathResponses(QUIC_CONNECTION* Connection)
 +{
@@ -645,7 +621,8 @@ diff --git a/src/core/send.c b/src/core/send.c
 +        if (!QuicPacketBuilderInitialize(&Builder, Connection, Path)) {
 +            continue;
 +        }
-+        if (QuicPacketBuilderPrepareForControlFrames(&Builder, FALSE, QUIC_CONN_SEND_FLAG_PATH_RESPONSE)) {
++        if (QuicPacketBuilderPrepareForControlFrames(&Builder, FALSE, QUIC_CONN_SEND_FLAG_PATH_RESPONSE) &&
++            Builder.Datagram != NULL && Builder.Metadata != NULL) {
 +            Builder.MinimumDatagramLength =
 +                (uint16_t)CXPLAT_MIN(1200, Builder.Datagram->Length);
 +            QUIC_PATH_RESPONSE_EX Frame;
@@ -669,7 +646,7 @@ diff --git a/src/core/send.c b/src/core/send.c
  _IRQL_requires_max_(PASSIVE_LEVEL)
  void
  QuicSendPathChallenges(
-@@ -1259,6 +1301,12 @@
+@@ -1259,6 +1304,12 @@ QuicSendFlush(
      // Send path challenges.
      // `QuicSendPathChallenges` might re-queue a path challenge immediately.
      //
@@ -683,9 +660,10 @@ diff --git a/src/core/send.c b/src/core/send.c
          Send->SendFlags &= ~QUIC_CONN_SEND_FLAG_PATH_CHALLENGE;
          QuicSendPathChallenges(Send);
 diff --git a/src/inc/msquic.h b/src/inc/msquic.h
+index e30f81621..c7402fdb6 100644
 --- a/src/inc/msquic.h
 +++ b/src/inc/msquic.h
-@@ -1045,6 +1045,35 @@
+@@ -1045,6 +1045,35 @@ typedef struct QUIC_SCHANNEL_CREDENTIAL_ATTRIBUTE_W {
  // Parameters for Connection.
  //
  #define QUIC_PARAM_CONN_QUIC_VERSION                    0x05000000  // uint32_t
@@ -721,7 +699,7 @@ diff --git a/src/inc/msquic.h b/src/inc/msquic.h
  #define QUIC_PARAM_CONN_LOCAL_ADDRESS                   0x05000001  // QUIC_ADDR
  #define QUIC_PARAM_CONN_REMOTE_ADDRESS                  0x05000002  // QUIC_ADDR
  #define QUIC_PARAM_CONN_IDEAL_PROCESSOR                 0x05000003  // uint16_t
-@@ -1374,6 +1403,9 @@
+@@ -1374,6 +1403,9 @@ typedef enum QUIC_CONNECTION_EVENT_TYPE {
      QUIC_CONNECTION_EVENT_ONE_WAY_DELAY_NEGOTIATED          = 17,   // Only indicated if QUIC_SETTINGS.OneWayDelayEnabled is TRUE.
      QUIC_CONNECTION_EVENT_NETWORK_STATISTICS                = 18,   // Only indicated if QUIC_SETTINGS.EnableNetStatsEvent is TRUE.
  #endif
@@ -731,7 +709,7 @@ diff --git a/src/inc/msquic.h b/src/inc/msquic.h
  } QUIC_CONNECTION_EVENT_TYPE;
  
  typedef struct QUIC_CONNECTION_EVENT {
-@@ -1447,6 +1479,11 @@
+@@ -1447,6 +1479,11 @@ typedef struct QUIC_CONNECTION_EVENT {
              QUIC_STATUS DeferredStatus;         // Most severe error status (only valid with QUIC_CREDENTIAL_FLAG_DEFER_CERTIFICATE_VALIDATION)
              QUIC_CERTIFICATE_CHAIN* Chain;      // Peer certificate chain (platform specific). Valid only during QUIC_CONNECTION_EVENT_PEER_CERTIFICATE_RECEIVED callback.
          } PEER_CERTIFICATE_RECEIVED;
@@ -744,9 +722,10 @@ diff --git a/src/inc/msquic.h b/src/inc/msquic.h
          struct {
              BOOLEAN IsNegotiated;
 diff --git a/src/inc/quic_datapath.h b/src/inc/quic_datapath.h
+index af0676bf9..119d52fb6 100644
 --- a/src/inc/quic_datapath.h
 +++ b/src/inc/quic_datapath.h
-@@ -448,6 +448,9 @@
+@@ -448,6 +448,9 @@ typedef enum CXPLAT_SOCKET_FLAGS {
      CXPLAT_SOCKET_FLAG_XDP          = 0x00000008, // Socket will use XDP
      CXPLAT_SOCKET_FLAG_QTIP         = 0x00000010, // Socket will use QTIP
      CXPLAT_SOCKET_FLAG_PARTITIONED  = 0x00000020, // Socket is partitioned

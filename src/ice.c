@@ -702,12 +702,26 @@ static bool ice_pump_stun(wtf_ice_binding* binding)
     return more;
 }
 
-static bool ice_local_loopback(const QUIC_ADDR* address)
+bool wtf_ice_is_usable_local_address(const QUIC_ADDR* address)
 {
-    if (QuicAddrGetFamily(address) == QUIC_ADDRESS_FAMILY_INET) {
-        return (ntohl(address->Ipv4.sin_addr.s_addr) >> 24) == 127;
+    if (!address) {
+        return false;
     }
-    return IN6_IS_ADDR_LOOPBACK(&address->Ipv6.sin6_addr);
+    QUIC_ADDR value = normalized_address(address);
+    if (QuicAddrIsWildCard(&value)) {
+        return false;
+    }
+    if (QuicAddrGetFamily(&value) == QUIC_ADDRESS_FAMILY_INET) {
+        uint32_t ip = ntohl(value.Ipv4.sin_addr.s_addr);
+        return (ip >> 24) != 127 && (ip >> 16) != 0xa9fe && (ip >> 28) != 0xe
+            && ip != 0xffffffffu;
+    }
+    if (QuicAddrGetFamily(&value) == QUIC_ADDRESS_FAMILY_INET6) {
+        const struct in6_addr* ip = &value.Ipv6.sin6_addr;
+        return !IN6_IS_ADDR_LOOPBACK(ip) && !IN6_IS_ADDR_LINKLOCAL(ip)
+            && !IN6_IS_ADDR_MULTICAST(ip);
+    }
+    return false;
 }
 
 static void ice_add_local_address(wtf_ice_t* ice, const struct sockaddr* address)
@@ -720,15 +734,12 @@ static void ice_add_local_address(wtf_ice_t* ice, const struct sockaddr* address
         memcpy(&value, address, sizeof(value.Ipv4));
     } else if (address->sa_family == AF_INET6) {
         memcpy(&value, address, sizeof(value.Ipv6));
-        if (IN6_IS_ADDR_LINKLOCAL(&value.Ipv6.sin6_addr)) {
-            return;
-        }
     } else {
         return;
     }
 
     value = normalized_address(&value);
-    if (QuicAddrIsWildCard(&value) || ice_local_loopback(&value)) {
+    if (!wtf_ice_is_usable_local_address(&value)) {
         return;
     }
     QuicAddrSetPort(&value, QuicAddrGetPort(&ice->binding->address));
@@ -1142,13 +1153,21 @@ static void ice_emit_migration(wtf_connection* conn, wtf_ice_t* ice, wtf_result_
     }
     for (size_t i = 0; i < n; i++) {
         wtf_session* session = sessions[i];
-        if (session->callback) {
+        wtf_session_callback_t callback = NULL;
+        void* user_context = NULL;
+        mtx_lock(&session->streams_mutex);
+        if (session->state != WTF_SESSION_CLOSED) {
+            callback = session->callback;
+            user_context = session->user_context;
+        }
+        mtx_unlock(&session->streams_mutex);
+        if (callback) {
             const wtf_session_event_t event = {
                 .type = WTF_SESSION_EVENT_ICE_MIGRATION_COMPLETE,
                 .session = session,
-                .user_context = session->user_context,
+                .user_context = user_context,
                 .ice_migration_complete = {.ice = ice, .result = result}};
-            session->callback(&event);
+            callback(&event);
         }
         wtf_session_unref(session);
     }

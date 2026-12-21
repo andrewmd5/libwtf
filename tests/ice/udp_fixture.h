@@ -64,11 +64,17 @@ inline std::string test_address(int& family)
         const void* numeric;
         socklen_t length;
         if (candidate_family == AF_INET) {
-            numeric = &reinterpret_cast<const sockaddr_in*>(addr->ifa_addr)->sin_addr;
+            const auto& ip = reinterpret_cast<const sockaddr_in*>(addr->ifa_addr)->sin_addr;
+            uint32_t host = ntohl(ip.s_addr);
+            if ((host >> 24) == 127 || (host >> 16) == 0xa9fe || (host >> 28) == 0xe
+                || host == 0xffffffffu) {
+                continue;
+            }
+            numeric = &ip;
             length = sizeof(sockaddr_in);
         } else if (candidate_family == AF_INET6) {
             const auto& ip = reinterpret_cast<const sockaddr_in6*>(addr->ifa_addr)->sin6_addr;
-            if (IN6_IS_ADDR_LINKLOCAL(&ip)) {
+            if (IN6_IS_ADDR_LINKLOCAL(&ip) || IN6_IS_ADDR_MULTICAST(&ip)) {
                 continue;
             }
             numeric = &ip;

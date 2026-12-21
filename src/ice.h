@@ -24,5 +24,6 @@ void wtf_ice_conn_closed(wtf_connection* conn, wtf_ice_connection_end end);
 void wtf_ice_migration_completed(wtf_connection* conn, QUIC_STATUS status);
 void wtf_ice_peer_address_changed(wtf_connection* conn, const QUIC_ADDR* remote);
 void wtf_ice_classify_interface(const QUIC_ADDR* local, wtf_interface_info_t* info);
+bool wtf_ice_is_usable_local_address(const QUIC_ADDR* address);
 
 #endif

@@ -302,7 +302,7 @@ else()
 endif()
 
 if(WIN32)
-    set(PLATFORM_LIBS ws2_32 iphlpapi bcrypt crypt32)
+    set(PLATFORM_LIBS ws2_32 iphlpapi bcrypt crypt32 ntdll)
     set(PLATFORM_LIBS ${PLATFORM_LIBS} $<$<CONFIG:Debug>:dbghelp>)
 else()
     find_package(Threads REQUIRED)

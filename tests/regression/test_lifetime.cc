@@ -15,6 +15,9 @@ extern "C" {
 #include "stream.h"
 #include "utils.h"
 #include "varint.h"
+#ifdef WTF_EXPERIMENTAL_ICE
+#include "ice.h"
+#endif
 
 wtf_result_t handle_request_stream(wtf_session_t*, const char*);
 void wtf_test_echo_session(wtf_session_t*);
@@ -1300,5 +1303,37 @@ TEST_F(LifetimeRegression, ClientSessionUsesPeerCreditReceivedDuringHandshake)
     conn->client = nullptr;
     conn->role = WTF_ENDPOINT_SERVER;
 }
+
+#ifdef WTF_EXPERIMENTAL_ICE
+TEST(IceAddressFilter, RejectsLinkLocalLoopbackWildcardAndMulticast)
+{
+    auto usable = [](const char* text) {
+        QUIC_ADDR addr = {};
+        EXPECT_TRUE(QuicAddrFromString(text, 4433, &addr)) << text;
+        return wtf_ice_is_usable_local_address(&addr);
+    };
+    EXPECT_FALSE(wtf_ice_is_usable_local_address(nullptr));
+    EXPECT_FALSE(usable("0.0.0.0"));
+    EXPECT_FALSE(usable("::"));
+    EXPECT_FALSE(usable("127.0.0.1"));
+    EXPECT_FALSE(usable("::1"));
+    EXPECT_FALSE(usable("::ffff:127.0.0.1"));
+    EXPECT_FALSE(usable("169.254.0.1"));
+    EXPECT_FALSE(usable("169.254.255.254"));
+    EXPECT_FALSE(usable("::ffff:169.254.10.20"));
+    EXPECT_FALSE(usable("fe80::1"));
+    EXPECT_FALSE(usable("224.0.0.1"));
+    EXPECT_FALSE(usable("255.255.255.255"));
+    EXPECT_FALSE(usable("ff02::1"));
+
+    EXPECT_TRUE(usable("192.0.2.1"));
+    EXPECT_TRUE(usable("10.0.0.1"));
+    EXPECT_TRUE(usable("169.253.1.1"));
+    EXPECT_TRUE(usable("169.255.1.1"));
+    EXPECT_TRUE(usable("::ffff:192.0.2.1"));
+    EXPECT_TRUE(usable("2001:db8::1"));
+    EXPECT_TRUE(usable("fd00::1"));
+}
+#endif
 
 } // namespace

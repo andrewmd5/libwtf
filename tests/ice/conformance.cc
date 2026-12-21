@@ -437,6 +437,8 @@ TEST_F(IceApiSpec, OrderedTrickleAndGenerationValidation)
         "candidate:1 1 UDP 2147483648 192.0.2.1 4000 typ host",
         "candidate:1 1 UDP 2114977791 192.0.2.1 65536 typ host",
         "candidate:1 1 UDP 2114977791 192.0.2.1 +4000 typ host",
+        "candidate:1 1 UDP 2114977791 169.254.1.1 4000 typ host",
+        "candidate:1 1 UDP 2114977791 fe80::1 4000 typ host",
         "candidate:1 1 UDP 2114977791 192.0.2.1 4000 typ host\r\na=end-of-candidates"};
     for (const char* candidate : invalid_candidates) {
         const wtf_ice_signal_t signal {
