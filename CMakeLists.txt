@@ -376,7 +376,13 @@ set(WTF_PUBLIC_HEADERS
 if(WTF_EXPERIMENTAL_ICE)
     wtf_add_private_juice()
     list(APPEND WTF_PUBLIC_HEADERS include/wtf_ice.h)
-    list(APPEND WTF_SOURCES src/ice.c src/interface.c)
+    list(APPEND WTF_SOURCES
+        src/ice/ice_address.c
+        src/ice/ice_binding.c
+        src/ice/ice_runtime.c
+        src/ice/ice_migration.c
+        src/ice/ice_agent.c
+    )
 endif()
 
 add_library(wtf ${WTF_SOURCES})
