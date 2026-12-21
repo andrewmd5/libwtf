@@ -42,7 +42,7 @@ TEST_F(Draft02Spec, ConnectRequiresOrigin)
 TEST_F(Draft02Spec, EnableSettingIsBoolean)
 {
     ReceiveSettings({{0x2b603742, 2}, {0xffd277, 1}});
-    EXPECT_FALSE(connection->peer_settings.settings_received);
+    EXPECT_EQ(WTF_SETTINGS_PENDING, connection->peer_settings.state);
     EXPECT_EQ(std::vector<uint64_t>({0x109}), connection_errors); // H3_SETTINGS_ERROR.
 }
 

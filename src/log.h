@@ -19,7 +19,8 @@ void wtf_log_internal(wtf_context* ctx, wtf_log_level_t level, const char* compo
         do {                                                                                       \
             wtf_context* wtf_log_ctx_ = (ctx);                                                     \
             if (wtf_log_ctx_ && wtf_log_ctx_->log_callback                                         \
-                && (level) >= wtf_log_ctx_->log_level) {                                           \
+                && (int)(level) >= atomic_load_explicit(&wtf_log_ctx_->log_level,                  \
+                                                        memory_order_acquire)) {                   \
                 wtf_log_internal(wtf_log_ctx_, level, component, __FILE__, __LINE__, __VA_ARGS__); \
             }                                                                                      \
         } while (0)

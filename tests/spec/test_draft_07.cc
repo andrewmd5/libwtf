@@ -15,7 +15,7 @@ TEST_F(Draft07ClientSpec, ServerLimitAppliesToQueuedAndNewSessions)
     EXPECT_TRUE(streams.empty());
 
     ReceiveSettings({{0xc671706a, 1}, {0x08, 1}, {0x33, 1}});
-    ASSERT_TRUE(connection->peer_settings.settings_received);
+    ASSERT_EQ(WTF_SETTINGS_EXCHANGED, connection->peer_settings.state);
     EXPECT_EQ(2u, streams.size()); // One control stream and one CONNECT.
     EXPECT_EQ(WTF_SESSION_HANDSHAKING, first->state);
     EXPECT_EQ(WTF_SESSION_CLOSED, surplus->state);
@@ -37,7 +37,7 @@ TEST_F(Draft07ClientSpec, ServerLimitAppliesToQueuedAndNewSessions)
 TEST_F(Draft07Spec, ClientSettingsAdvertiseCapacityAndRfcDatagrams)
 {
     ReceiveSettings({{0xc671706a, 3}, {0x33, 1}});
-    ASSERT_TRUE(connection->peer_settings.settings_received);
+    ASSERT_EQ(WTF_SETTINGS_EXCHANGED, connection->peer_settings.state);
     EXPECT_EQ(WTF_WEBTRANSPORT_DRAFT_07, connection->selected_webtransport_draft);
     EXPECT_EQ(3u, connection->peer_settings.webtransport_max_sessions);
 
@@ -51,7 +51,7 @@ TEST_F(Draft07Spec, ClientSettingsAdvertiseCapacityAndRfcDatagrams)
 TEST_F(Draft07Spec, LegacyDatagramSettingDoesNotEnableDraft07)
 {
     ReceiveSettings({{0xc671706a, 3}, {0xffd277, 1}});
-    EXPECT_FALSE(connection->peer_settings.settings_received);
+    EXPECT_EQ(WTF_SETTINGS_PENDING, connection->peer_settings.state);
     EXPECT_FALSE(connection_errors.empty());
 }
 

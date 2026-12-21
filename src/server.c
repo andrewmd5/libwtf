@@ -718,7 +718,6 @@ void wtf_server_destroy(wtf_server_t* server)
     wtf_connection** connections = NULL;
 
     mtx_lock(&srv->connections_mutex);
-    srv->destroying = true;
     connection_count = connection_map_size(&srv->connections);
     if (connection_count > 0) {
         connections = malloc(sizeof(*connections) * connection_count);

@@ -15,7 +15,7 @@ wtf_connection MakeConnection(wtf_webtransport_draft_t draft = WTF_WEBTRANSPORT_
 {
     wtf_connection conn = {};
     conn.requested_webtransport_draft = draft;
-    conn.reliable_reset_negotiated = true;
+    conn.reliable_reset = WTF_RELIABLE_RESET_NEGOTIATED;
     wtf_settings_init(&conn.local_settings);
     conn.local_settings.qpack_max_table_capacity = WTF_QPACK_DYNAMIC_TABLE_SIZE;
     conn.local_settings.qpack_blocked_streams = WTF_QPACK_MAX_BLOCKED_STREAMS;
@@ -153,9 +153,9 @@ TEST(Settings, DecodesDraft15Settings)
     pos = AppendSetting(pos, WTF_SETTING_WT_INITIAL_MAX_STREAMS_BIDI, 7);
 
     ASSERT_TRUE(wtf_settings_decode_frame(&conn, peer_body, static_cast<size_t>(pos - peer_body)));
-    EXPECT_TRUE(conn.peer_settings.enable_webtransport);
-    EXPECT_TRUE(conn.peer_settings.enable_webtransport_draft15);
-    EXPECT_TRUE(conn.peer_settings.h3_datagram_rfc_enabled);
+    EXPECT_TRUE(wtf_settings_has_capability(&conn.peer_settings, WTF_CAP_WT_ANY));
+    EXPECT_TRUE(wtf_settings_has_capability(&conn.peer_settings, WTF_CAP_WT_DRAFT15));
+    EXPECT_TRUE(wtf_settings_has_capability(&conn.peer_settings, WTF_CAP_H3_DATAGRAM_RFC));
     EXPECT_EQ(conn.peer_settings.wt_initial_max_streams_bidi, 7u);
     EXPECT_EQ(conn.peer_settings.wt_initial_max_streams_uni, 0u);
     EXPECT_EQ(conn.peer_settings.wt_initial_max_data, 0u);
@@ -172,9 +172,9 @@ TEST(Settings, DecodesDraft07Settings)
     pos = AppendSetting(pos, WTF_SETTING_WEBTRANSPORT_MAX_SESSIONS_DRAFT07, 3);
 
     ASSERT_TRUE(wtf_settings_decode_frame(&conn, peer_body, static_cast<size_t>(pos - peer_body)));
-    EXPECT_TRUE(conn.peer_settings.enable_webtransport);
-    EXPECT_TRUE(conn.peer_settings.enable_webtransport_draft07);
-    EXPECT_TRUE(conn.peer_settings.h3_datagram_rfc_enabled);
+    EXPECT_TRUE(wtf_settings_has_capability(&conn.peer_settings, WTF_CAP_WT_ANY));
+    EXPECT_TRUE(wtf_settings_has_capability(&conn.peer_settings, WTF_CAP_WT_DRAFT07));
+    EXPECT_TRUE(wtf_settings_has_capability(&conn.peer_settings, WTF_CAP_H3_DATAGRAM_RFC));
     EXPECT_EQ(conn.peer_settings.webtransport_max_sessions, 3u);
 }
 
@@ -189,10 +189,10 @@ TEST(Settings, DecodesDraft02Settings)
     pos = AppendSetting(pos, WTF_SETTING_ENABLE_WEBTRANSPORT_DRAFT02, 1);
 
     ASSERT_TRUE(wtf_settings_decode_frame(&conn, peer_body, static_cast<size_t>(pos - peer_body)));
-    EXPECT_TRUE(conn.peer_settings.enable_webtransport);
-    EXPECT_TRUE(conn.peer_settings.enable_webtransport_draft02);
-    EXPECT_TRUE(conn.peer_settings.h3_datagram_enabled);
-    EXPECT_TRUE(conn.peer_settings.h3_datagram_draft04_enabled);
+    EXPECT_TRUE(wtf_settings_has_capability(&conn.peer_settings, WTF_CAP_WT_ANY));
+    EXPECT_TRUE(wtf_settings_has_capability(&conn.peer_settings, WTF_CAP_WT_DRAFT02));
+    EXPECT_TRUE(wtf_settings_has_capability(&conn.peer_settings, WTF_CAP_H3_DATAGRAM_ANY));
+    EXPECT_TRUE(wtf_settings_has_capability(&conn.peer_settings, WTF_CAP_H3_DATAGRAM_DRAFT04));
 }
 
 TEST(Settings, RejectsInvalidBooleanSettings)
@@ -219,5 +219,5 @@ TEST(Settings, AllowsNonZeroDraft15EnableValues)
     pos = AppendSetting(pos, WTF_SETTING_WT_ENABLED_DRAFT15, 2);
 
     ASSERT_TRUE(wtf_settings_decode_frame(&conn, peer_body, static_cast<size_t>(pos - peer_body)));
-    EXPECT_TRUE(conn.peer_settings.enable_webtransport_draft15);
+    EXPECT_TRUE(wtf_settings_has_capability(&conn.peer_settings, WTF_CAP_WT_DRAFT15));
 }

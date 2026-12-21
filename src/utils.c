@@ -448,21 +448,20 @@ wtf_result_t wtf_internal_send_context_create(size_t length, wtf_internal_send_c
     }
 
     ctx->buffers = ctx->inline_buffers;
-    ctx->buffers_inline = true;
     ctx->count = 1;
-    ctx->internal_send = true;
+    ctx->origin = WTF_SEND_ORIGIN_INTERNAL;
+    ctx->flags = WTF_SEND_FLAG_NONE;
 
     uint8_t* payload = NULL;
     if (length <= WTF_INLINE_SEND_STORAGE) {
         payload = ctx->inline_data;
-        ctx->owns_buffer_data = false;
     } else {
         payload = malloc(length);
         if (!payload) {
             free(ctx);
             return WTF_ERROR_OUT_OF_MEMORY;
         }
-        ctx->owns_buffer_data = true;
+        ctx->flags |= WTF_SEND_FLAG_OWNS_DATA;
     }
 
     ctx->buffers[0].data = payload;
@@ -508,9 +507,9 @@ wtf_result_t wtf_internal_send_context_take_buffer(uint8_t* data, size_t length,
     }
 
     ctx->buffers = ctx->inline_buffers;
-    ctx->buffers_inline = true;
     ctx->count = 1;
-    ctx->internal_send = true;
+    ctx->origin = WTF_SEND_ORIGIN_INTERNAL;
+    ctx->flags = WTF_SEND_FLAG_NONE;
     ctx->buffers[0].length = (uint32_t)length;
 
     if (length <= WTF_INLINE_SEND_STORAGE) {
@@ -519,10 +518,9 @@ wtf_result_t wtf_internal_send_context_take_buffer(uint8_t* data, size_t length,
         }
         free(data);
         ctx->buffers[0].data = ctx->inline_data;
-        ctx->owns_buffer_data = false;
     } else {
         ctx->buffers[0].data = data;
-        ctx->owns_buffer_data = true;
+        ctx->flags |= WTF_SEND_FLAG_OWNS_DATA;
     }
 
     *send_ctx = ctx;
@@ -541,7 +539,7 @@ void wtf_internal_send_context_destroy(wtf_internal_send_context* send_ctx)
             app_offset = send_ctx->count;
         }
 
-        if (send_ctx->owns_buffer_data) {
+        if ((send_ctx->flags & WTF_SEND_FLAG_OWNS_DATA) != 0) {
             for (uint32_t i = app_offset; i < send_ctx->count; i++) {
                 const uint8_t* payload = send_ctx->buffers[i].data;
                 if (payload && payload != send_ctx->inline_data) {
@@ -550,7 +548,7 @@ void wtf_internal_send_context_destroy(wtf_internal_send_context* send_ctx)
             }
         }
 
-        if (!send_ctx->buffers_inline) {
+        if (send_ctx->buffers != send_ctx->inline_buffers) {
             free(send_ctx->buffers);
         }
     }

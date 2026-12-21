@@ -10,6 +10,14 @@
 #include "stream.h"
 #include "utils.h"
 
+static bool wtf_http3_stream_is_connect_mode(wtf_http3_stream_mode_t mode)
+{
+    return mode == WTF_HTTP3_STREAM_MODE_CONNECT_HEADERS_DONE
+        || mode == WTF_HTTP3_STREAM_MODE_CLIENT_CONNECT
+        || mode == WTF_HTTP3_STREAM_MODE_CLIENT_CONNECT_SENT
+        || mode == WTF_HTTP3_STREAM_MODE_CLIENT_CONNECT_ESTABLISHED;
+}
+
 bool wtf_connection_associate_stream_with_session(wtf_connection* conn, wtf_http3_stream* h3_stream,
                                                   wtf_session* session)
 {
@@ -19,7 +27,7 @@ bool wtf_connection_associate_stream_with_session(wtf_connection* conn, wtf_http
     uint64_t stream_id = h3_stream->id;
     uint64_t session_id = session->id;
     if (h3_stream->webtransport_session || stream_id == session_id
-        || (h3_stream->flags & WTF_HTTP3_STREAM_FLAG_CLIENT_CONNECT) != 0) {
+        || wtf_http3_stream_is_connect_mode(h3_stream->mode)) {
         WTF_LOG_ERROR(conn->context, "stream",
                       "Cannot transfer CONNECT stream %llu to a WebTransport data stream",
                       (unsigned long long)stream_id);
@@ -50,12 +58,29 @@ bool wtf_connection_associate_stream_with_session(wtf_connection* conn, wtf_http
         return false;
     }
 
+    mtx_lock(&h3_stream->mutex);
+    HQUIC quic_stream = h3_stream->quic_stream;
+    mtx_unlock(&h3_stream->mutex);
+
+    mtx_lock(&session->streams_mutex);
+    if (atomic_load_explicit(&session->lifecycle, memory_order_acquire) != WTF_LIFECYCLE_LIVE
+        || session->state == WTF_SESSION_CLOSED) {
+        mtx_unlock(&session->streams_mutex);
+        wtf_stream_destroy(wt_stream);
+        if (quic_stream) {
+            conn->context->quic_api->StreamShutdown(
+                quic_stream,
+                QUIC_STREAM_SHUTDOWN_FLAG_ABORT_SEND | QUIC_STREAM_SHUTDOWN_FLAG_ABORT_RECEIVE,
+                WTF_WEBTRANSPORT_SESSION_GONE);
+        }
+        return false;
+    }
+
     if (session->callback) {
         wt_stream->callback = NULL;
         wt_stream->user_context = session->user_context;
     }
 
-    mtx_lock(&session->streams_mutex);
     existing_itr = stream_map_get(&session->streams, stream_id);
     if (!stream_map_is_end(existing_itr)) {
         mtx_unlock(&session->streams_mutex);
@@ -66,13 +91,16 @@ bool wtf_connection_associate_stream_with_session(wtf_connection* conn, wtf_http
         return true;
     }
 
-    bool limit_reached = false;
-    bool flow_control_violation = false;
-    bool counted_incoming_stream = false;
+    enum {
+        WTF_ADMIT_OK,
+        WTF_ADMIT_OK_FLOW_CONTROL,
+        WTF_ADMIT_LOCAL_LIMIT,
+        WTF_ADMIT_FLOW_CONTROL_VIOLATION
+    } admit = WTF_ADMIT_OK;
     size_t active_streams = stream_map_size(&session->streams) + session->pending_stream_count;
 
     if (active_streams >= session->max_streams) {
-        limit_reached = true;
+        admit = WTF_ADMIT_LOCAL_LIMIT;
     } else if (wtf_connection_uses_webtransport_flow_control(session->connection)) {
         uint64_t* count = stream_type == WTF_STREAM_BIDIRECTIONAL
             ? &session->incoming_streams_bidi
@@ -81,38 +109,41 @@ bool wtf_connection_associate_stream_with_session(wtf_connection* conn, wtf_http
             ? session->local_max_streams_bidi
             : session->local_max_streams_uni;
         if (*count >= limit) {
-            limit_reached = true;
-            flow_control_violation = true;
+            admit = WTF_ADMIT_FLOW_CONTROL_VIOLATION;
         } else {
             (*count)++;
-            counted_incoming_stream = true;
+            admit = WTF_ADMIT_OK_FLOW_CONTROL;
         }
-    } else {
-        limit_reached = false;
     }
 
-    if (limit_reached) {
+    if (admit == WTF_ADMIT_LOCAL_LIMIT || admit == WTF_ADMIT_FLOW_CONTROL_VIOLATION) {
         mtx_unlock(&session->streams_mutex);
         WTF_LOG_WARN(conn->context, "stream",
                      "Session %llu reached stream limit before associating stream %llu",
                      (unsigned long long)session_id, (unsigned long long)stream_id);
         wtf_stream_destroy(wt_stream);
-        if (flow_control_violation) {
+        if (admit == WTF_ADMIT_FLOW_CONTROL_VIOLATION) {
             wtf_session_fail_flow_control(session);
         }
-        if (h3_stream->quic_stream) {
+        if (quic_stream) {
             conn->context->quic_api->StreamShutdown(
-                h3_stream->quic_stream,
+                quic_stream,
                 QUIC_STREAM_SHUTDOWN_FLAG_ABORT_SEND | QUIC_STREAM_SHUTDOWN_FLAG_ABORT_RECEIVE,
-                flow_control_violation ? WTF_WEBTRANSPORT_FLOW_CONTROL_ERROR
-                                       : WTF_WEBTRANSPORT_BUFFERED_STREAM_REJECTED);
+                admit == WTF_ADMIT_FLOW_CONTROL_VIOLATION
+                    ? WTF_WEBTRANSPORT_FLOW_CONTROL_ERROR
+                    : WTF_WEBTRANSPORT_BUFFERED_STREAM_REJECTED);
         }
         return false;
     }
 
+    if (quic_stream) {
+        wt_stream->quic_stream = quic_stream;
+    }
+
     stream_map_itr itr = stream_map_insert(&session->streams, stream_id, wt_stream);
     if (stream_map_is_end(itr)) {
-        if (counted_incoming_stream) {
+        wt_stream->quic_stream = NULL;
+        if (admit == WTF_ADMIT_OK_FLOW_CONTROL) {
             if (stream_type == WTF_STREAM_BIDIRECTIONAL && session->incoming_streams_bidi > 0) {
                 session->incoming_streams_bidi--;
             } else if (stream_type == WTF_STREAM_UNIDIRECTIONAL
@@ -125,18 +156,23 @@ bool wtf_connection_associate_stream_with_session(wtf_connection* conn, wtf_http
         wtf_stream_destroy(wt_stream);
         return false;
     }
+    wt_stream->registration = WTF_STREAM_REG_ACTIVE;
     wtf_stream_add_ref(wt_stream);
 
-    HQUIC quic_stream = h3_stream->quic_stream;
     if (quic_stream) {
-        wt_stream->quic_stream = quic_stream;
-        h3_stream->quic_stream = NULL;
-        h3_stream->callback_transferred = true;
         wtf_stream_add_ref(wt_stream);
     }
+
+    wtf_session_callback_t session_callback = session->callback;
+    void* session_user_context = session->user_context;
     mtx_unlock(&session->streams_mutex);
 
     if (quic_stream) {
+        mtx_lock(&h3_stream->mutex);
+        h3_stream->quic_stream = NULL;
+        h3_stream->mode = WTF_HTTP3_STREAM_MODE_WEBTRANSPORT_TRANSFERRED;
+        mtx_unlock(&h3_stream->mutex);
+
         conn->context->quic_api->SetCallbackHandler(
             quic_stream, wtf_upgraded_stream_callback, wt_stream);
     }
@@ -147,13 +183,13 @@ bool wtf_connection_associate_stream_with_session(wtf_connection* conn, wtf_http
                   stream_type == WTF_STREAM_BIDIRECTIONAL ? "bidirectional" : "unidirectional",
                   (unsigned long long)session_id);
 
-    if (session->callback) {
+    if (session_callback) {
         wtf_session_event_t event = {
             .type = WTF_SESSION_EVENT_STREAM_OPENED,
             .session = (wtf_session_t*)session,
-            .user_context = session->user_context,
+            .user_context = session_user_context,
             .stream_opened = {.stream = (wtf_stream_t*)wt_stream, .stream_type = stream_type}};
-        session->callback(&event);
+        session_callback(&event);
     }
 
     wtf_stream_release(wt_stream);
@@ -162,7 +198,7 @@ bool wtf_connection_associate_stream_with_session(wtf_connection* conn, wtf_http
 
 bool wtf_connection_uses_webtransport_flow_control(const wtf_connection* conn)
 {
-    return conn && conn->webtransport_flow_control_enabled;
+    return conn && conn->flow_control == WTF_FLOW_CONTROL_ENABLED;
 }
 
 bool wtf_connection_uses_original_draft02(const wtf_connection* conn)
@@ -170,7 +206,7 @@ bool wtf_connection_uses_original_draft02(const wtf_connection* conn)
     // AUTO and browser peers can use the RFC datagram format with draft-02 CONNECT.
     return conn->selected_webtransport_draft == WTF_WEBTRANSPORT_DRAFT_02
         && (conn->requested_webtransport_draft == WTF_WEBTRANSPORT_DRAFT_02
-            || !conn->peer_settings.h3_datagram_rfc_enabled);
+            || !wtf_settings_has_capability(&conn->peer_settings, WTF_CAP_H3_DATAGRAM_RFC));
 }
 
 static wtf_connection* wtf_connection_create_common(wtf_context* context, HQUIC quic_connection,
@@ -192,8 +228,11 @@ static wtf_connection* wtf_connection_create_common(wtf_context* context, HQUIC 
         return NULL;
     }
     atomic_init(&conn->ref_count, 1);
+    atomic_init(&conn->lifecycle, WTF_LIFECYCLE_LIVE);
+    atomic_init(&conn->http3_status, WTF_HTTP3_STATUS_OK);
     conn->id = connection_id;
     conn->quic_connection = quic_connection;
+    conn->transport_state = WTF_TRANSPORT_OPEN;
     conn->context = context;
     conn->role = role;
     conn->requested_webtransport_draft = requested_draft;
@@ -204,19 +243,13 @@ static wtf_connection* wtf_connection_create_common(wtf_context* context, HQUIC 
         : WTF_DEFAULT_MAX_STREAMS_PER_SESSION;
     conn->max_data_per_session = max_data_per_session > 0 ? max_data_per_session
                                                           : WTF_DEFAULT_MAX_DATA_PER_SESSION;
-    atomic_init(&conn->datagram_send_enabled, false);
+    atomic_init(&conn->datagram_send_state, WTF_DATAGRAM_UNAVAILABLE);
     atomic_init(&conn->max_datagram_size, 0);
 
     wtf_settings_init(&conn->local_settings);
     wtf_settings_init(&conn->peer_settings);
-    conn->local_settings.h3_datagram_enabled = true;
-    conn->local_settings.h3_datagram_rfc_enabled = true;
-    conn->local_settings.h3_datagram_draft04_enabled = true;
-    conn->local_settings.enable_connect_protocol = true;
-    conn->local_settings.enable_webtransport = true;
-    conn->local_settings.enable_webtransport_draft02 = true;
-    conn->local_settings.enable_webtransport_draft07 = true;
-    conn->local_settings.enable_webtransport_draft15 = true;
+    conn->local_settings.capabilities
+        = WTF_CAP_CONNECT_PROTOCOL | WTF_CAP_H3_DATAGRAM_ANY | WTF_CAP_WT_ANY;
     conn->local_settings.webtransport_max_sessions = conn->max_sessions;
     conn->local_settings.wt_initial_max_streams_bidi = conn->max_streams_per_session;
     conn->local_settings.wt_initial_max_streams_uni
@@ -327,10 +360,10 @@ static void wtf_connection_dispose(wtf_connection* conn)
         return;
     }
 
-    if (conn->destroyed) {
+    if (atomic_exchange_explicit(&conn->lifecycle, WTF_LIFECYCLE_DISPOSED, memory_order_acq_rel)
+        != WTF_LIFECYCLE_LIVE) {
         return;
     }
-    conn->destroyed = true;
 
     mtx_lock(&conn->sessions_mutex);
     for (session_map_itr itr = session_map_first(&conn->sessions); !session_map_is_end(itr);
@@ -384,23 +417,75 @@ static void wtf_connection_finish_transport_close(wtf_connection* conn)
 {
     mtx_lock(&conn->transport_mutex);
     conn->quic_connection = NULL;
-    conn->transport_closing = false;
+    conn->transport_state = WTF_TRANSPORT_CLOSED;
     cnd_broadcast(&conn->transport_idle);
     mtx_unlock(&conn->transport_mutex);
+}
+
+bool wtf_connection_pin_transport(wtf_connection* conn, HQUIC* handle, const QUIC_API_TABLE** api,
+                                  bool* pinned)
+{
+    if (!conn || !handle || !api || !pinned) {
+        return false;
+    }
+
+    *handle = NULL;
+    *api = NULL;
+    *pinned = false;
+
+    mtx_lock(&conn->transport_mutex);
+    if (atomic_load_explicit(&conn->lifecycle, memory_order_acquire) != WTF_LIFECYCLE_LIVE
+        || conn->transport_state != WTF_TRANSPORT_OPEN || !conn->context
+        || !conn->context->quic_api) {
+        mtx_unlock(&conn->transport_mutex);
+        return false;
+    }
+
+    *handle = conn->quic_connection;
+    *api = conn->context->quic_api;
+    if (*handle) {
+        conn->transport_readers++;
+        *pinned = true;
+    }
+    mtx_unlock(&conn->transport_mutex);
+    return true;
+}
+
+void wtf_connection_unpin_transport(wtf_connection* conn, QUIC_CONNECTION_CLOSE_FN close_fn,
+                                    bool pinned)
+{
+    if (!conn || !pinned) {
+        return;
+    }
+
+    HQUIC deferred = NULL;
+    mtx_lock(&conn->transport_mutex);
+    if (conn->transport_readers > 0 && --conn->transport_readers == 0) {
+        deferred = conn->deferred_transport_close;
+        conn->deferred_transport_close = NULL;
+        cnd_broadcast(&conn->transport_idle);
+    }
+    mtx_unlock(&conn->transport_mutex);
+
+    if (deferred && close_fn) {
+        close_fn(deferred);
+        wtf_connection_finish_transport_close(conn);
+    }
 }
 
 void wtf_connection_close_transport(wtf_connection* conn, bool shutdown)
 {
     mtx_lock(&conn->transport_mutex);
-    while (conn->transport_closing) {
+    while (conn->transport_state == WTF_TRANSPORT_CLOSING) {
         cnd_wait(&conn->transport_idle, &conn->transport_mutex);
     }
     HQUIC handle = conn->quic_connection;
     if (!handle) {
+        conn->transport_state = WTF_TRANSPORT_CLOSED;
         mtx_unlock(&conn->transport_mutex);
         return;
     }
-    conn->transport_closing = true;
+    conn->transport_state = WTF_TRANSPORT_CLOSING;
     while (conn->transport_readers > 0) {
         cnd_wait(&conn->transport_idle, &conn->transport_mutex);
     }
@@ -419,7 +504,7 @@ wtf_result_t wtf_connection_get_statistics(wtf_connection* conn, QUIC_STATISTICS
 {
     mtx_lock(&conn->transport_mutex);
     HQUIC handle = conn->quic_connection;
-    if (!handle || conn->transport_closing) {
+    if (!handle || conn->transport_state != WTF_TRANSPORT_OPEN) {
         mtx_unlock(&conn->transport_mutex);
         return WTF_ERROR_INVALID_STATE;
     }
@@ -529,8 +614,16 @@ QUIC_STATUS QUIC_API wtf_connection_callback(HQUIC Connection, void* Context,
                     = (wtf_internal_send_context*)Event->DATAGRAM_SEND_STATE_CHANGED.ClientContext;
                 if (send_ctx) {
                     wtf_session* session = send_ctx->session;
+                    wtf_session_callback_t session_callback = NULL;
+                    void* session_user_context = NULL;
+                    if (session) {
+                        mtx_lock(&session->streams_mutex);
+                        session_callback = session->callback;
+                        session_user_context = session->user_context;
+                        mtx_unlock(&session->streams_mutex);
+                    }
 
-                    if (session && session->callback) {
+                    if (session && session_callback) {
                         uint32_t app_offset = send_ctx->app_buffer_offset;
                         if (app_offset > send_ctx->count) {
                             app_offset = send_ctx->count;
@@ -538,7 +631,7 @@ QUIC_STATUS QUIC_API wtf_connection_callback(HQUIC Connection, void* Context,
                         wtf_session_event_t event = {
                             .type = WTF_SESSION_EVENT_DATAGRAM_SEND_STATE_CHANGE,
                             .session = session,
-                            .user_context = session->user_context,
+                            .user_context = session_user_context,
                             .datagram_send_state_changed = {
                                 .buffers = send_ctx->count > app_offset
                                     ? &send_ctx->buffers[app_offset]
@@ -547,7 +640,7 @@ QUIC_STATUS QUIC_API wtf_connection_callback(HQUIC Connection, void* Context,
                                 .state = (wtf_datagram_send_state_t)
                                              Event->DATAGRAM_SEND_STATE_CHANGED.State,
                                 .operation_context = send_ctx->operation_context}};
-                        session->callback(&event);
+                        session_callback(&event);
                     }
 
                     if (QUIC_DATAGRAM_SEND_STATE_IS_FINAL(
@@ -636,11 +729,13 @@ QUIC_STATUS QUIC_API wtf_connection_callback(HQUIC Connection, void* Context,
             const QUIC_API_TABLE* api = conn->context->quic_api;
             mtx_lock(&conn->transport_mutex);
             HQUIC handle = conn->quic_connection;
-            bool owns_close = handle && !conn->transport_closing
+            bool owns_close = handle && conn->transport_state == WTF_TRANSPORT_OPEN
                 && !Event->SHUTDOWN_COMPLETE.AppCloseInProgress;
             bool close_now = owns_close && conn->transport_readers == 0;
             if (owns_close) {
-                conn->transport_closing = true;
+                conn->transport_state = WTF_TRANSPORT_CLOSING;
+            } else if (conn->transport_state == WTF_TRANSPORT_OPEN) {
+                conn->transport_state = WTF_TRANSPORT_CLOSED;
             }
             conn->quic_connection = NULL;
             mtx_unlock(&conn->transport_mutex);
@@ -715,10 +810,13 @@ QUIC_STATUS QUIC_API wtf_connection_callback(HQUIC Connection, void* Context,
             conn->context->quic_api->GetParam(Connection, QUIC_PARAM_CONN_REMOTE_ADDRESS,
                 &address_size, &conn->peer_address);
 #endif
-            bool send_enabled = Event->DATAGRAM_STATE_CHANGED.SendEnabled ? true : false;
-            uint32_t max_send_length = send_enabled ? Event->DATAGRAM_STATE_CHANGED.MaxSendLength
-                                                    : 0;
-            atomic_store_explicit(&conn->datagram_send_enabled, send_enabled,
+            wtf_datagram_availability_t send_state = Event->DATAGRAM_STATE_CHANGED.SendEnabled
+                ? WTF_DATAGRAM_AVAILABLE
+                : WTF_DATAGRAM_UNAVAILABLE;
+            uint32_t max_send_length = send_state == WTF_DATAGRAM_AVAILABLE
+                ? Event->DATAGRAM_STATE_CHANGED.MaxSendLength
+                : 0;
+            atomic_store_explicit(&conn->datagram_send_state, (int)send_state,
                                   memory_order_release);
             atomic_store_explicit(&conn->max_datagram_size, max_send_length,
                                   memory_order_release);
@@ -731,13 +829,13 @@ QUIC_STATUS QUIC_API wtf_connection_callback(HQUIC Connection, void* Context,
 
 #ifdef QUIC_API_ENABLE_PREVIEW_FEATURES
         case QUIC_CONNECTION_EVENT_RELIABLE_RESET_NEGOTIATED: {
-            conn->reliable_reset_negotiation_complete = true;
-            conn->reliable_reset_negotiated
-                = Event->RELIABLE_RESET_NEGOTIATED.IsNegotiated ? true : false;
+            conn->reliable_reset = Event->RELIABLE_RESET_NEGOTIATED.IsNegotiated
+                ? WTF_RELIABLE_RESET_NEGOTIATED
+                : WTF_RELIABLE_RESET_UNSUPPORTED;
             WTF_LOG_DEBUG(conn->context, "conn", "Reliable reset negotiated: %s",
-                          conn->reliable_reset_negotiated ? "yes" : "no");
+                          conn->reliable_reset == WTF_RELIABLE_RESET_NEGOTIATED ? "yes" : "no");
 
-            if (!conn->reliable_reset_negotiated
+            if (conn->reliable_reset != WTF_RELIABLE_RESET_NEGOTIATED
                 && conn->selected_webtransport_draft == WTF_WEBTRANSPORT_DRAFT_15) {
                 WTF_LOG_ERROR(conn->context, "conn",
                               "Draft-15 WebTransport selected without reliable reset");
@@ -767,7 +865,7 @@ QUIC_STATUS QUIC_API wtf_connection_callback(HQUIC Connection, void* Context,
 
 wtf_session* wtf_connection_find_session(wtf_connection* conn, uint64_t session_id)
 {
-    if (!conn || conn->destroyed)
+    if (!conn || atomic_load_explicit(&conn->lifecycle, memory_order_acquire) != WTF_LIFECYCLE_LIVE)
         return NULL;
 
     mtx_lock(&conn->sessions_mutex);
@@ -776,7 +874,7 @@ wtf_session* wtf_connection_find_session(wtf_connection* conn, uint64_t session_
     wtf_session* session = NULL;
     if (!session_map_is_end(itr)) {
         session = itr.data->val;
-        if (session->destroyed) {
+        if (atomic_load_explicit(&session->lifecycle, memory_order_acquire) != WTF_LIFECYCLE_LIVE) {
             session = NULL;
         } else {
             wtf_session_add_ref(session);

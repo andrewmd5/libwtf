@@ -91,16 +91,64 @@ static bool wtf_http3_stream_buffer_reserve(wtf_http3_stream* stream, size_t len
     return true;
 }
 
+static bool wtf_http3_conn_is_live(const wtf_connection* conn)
+{
+    return conn
+        && atomic_load_explicit(&conn->lifecycle, memory_order_acquire) == WTF_LIFECYCLE_LIVE;
+}
+
+static bool wtf_http3_conn_failed(const wtf_connection* conn)
+{
+    return !conn
+        || atomic_load_explicit(&conn->http3_status, memory_order_acquire)
+            != WTF_HTTP3_STATUS_OK;
+}
+
+static bool wtf_http3_stream_is_client_connect(wtf_http3_stream_mode_t mode)
+{
+    return mode == WTF_HTTP3_STREAM_MODE_CLIENT_CONNECT
+        || mode == WTF_HTTP3_STREAM_MODE_CLIENT_CONNECT_SENT
+        || mode == WTF_HTTP3_STREAM_MODE_CLIENT_CONNECT_ESTABLISHED;
+}
+
+static bool wtf_http3_stream_is_webtransport(wtf_http3_stream_mode_t mode)
+{
+    return mode == WTF_HTTP3_STREAM_MODE_WEBTRANSPORT_PENDING
+        || mode == WTF_HTTP3_STREAM_MODE_WEBTRANSPORT_TRANSFERRED;
+}
+
+static bool wtf_http3_stream_is_terminated_state(wtf_internal_stream_state_t state)
+{
+    return state == WTF_INTERNAL_STREAM_STATE_HALF_CLOSED_REMOTE
+        || state == WTF_INTERNAL_STREAM_STATE_CLOSED
+        || state == WTF_INTERNAL_STREAM_STATE_RESET
+        || state == WTF_INTERNAL_STREAM_STATE_DESTROYED;
+}
+
 static void wtf_http3_shutdown_connection(wtf_connection* conn, uint64_t error_code)
 {
-    if (!conn || !conn->context || !conn->context->quic_api
-        || !conn->quic_connection || conn->http3_failed) {
+    if (!conn) {
         return;
     }
 
-    conn->http3_failed = true;
-    conn->context->quic_api->ConnectionShutdown(
-        conn->quic_connection, QUIC_CONNECTION_SHUTDOWN_FLAG_NONE, error_code);
+    HQUIC quic_connection = NULL;
+    const QUIC_API_TABLE* api = NULL;
+    bool pinned = false;
+    if (!wtf_connection_pin_transport(conn, &quic_connection, &api, &pinned)) {
+        return;
+    }
+    if (!quic_connection) {
+        wtf_connection_unpin_transport(conn, api->ConnectionClose, pinned);
+        return;
+    }
+    if (atomic_exchange_explicit(&conn->http3_status, WTF_HTTP3_STATUS_FAILED, memory_order_acq_rel)
+        != WTF_HTTP3_STATUS_OK) {
+        wtf_connection_unpin_transport(conn, api->ConnectionClose, pinned);
+        return;
+    }
+
+    api->ConnectionShutdown(quic_connection, QUIC_CONNECTION_SHUTDOWN_FLAG_NONE, error_code);
+    wtf_connection_unpin_transport(conn, api->ConnectionClose, pinned);
 }
 
 static bool wtf_http3_is_critical_stream_type(uint64_t type)
@@ -111,17 +159,25 @@ static bool wtf_http3_is_critical_stream_type(uint64_t type)
 
 static void wtf_http3_abort_stream(wtf_http3_stream* stream, uint64_t error_code)
 {
-    if (!stream || !stream->connection || !stream->connection->context
-        || !stream->connection->context->quic_api
-        || !stream->quic_stream) {
+    if (!stream) {
         return;
     }
 
-    stream->state = WTF_INTERNAL_STREAM_STATE_RESET;
-    stream->connection->context->quic_api->StreamShutdown(
-        stream->quic_stream,
-        QUIC_STREAM_SHUTDOWN_FLAG_ABORT_SEND | QUIC_STREAM_SHUTDOWN_FLAG_ABORT_RECEIVE,
-        error_code);
+    HQUIC handle = NULL;
+    const QUIC_API_TABLE* api = NULL;
+    mtx_lock(&stream->mutex);
+    if (stream->state != WTF_INTERNAL_STREAM_STATE_DESTROYED) {
+        stream->state = WTF_INTERNAL_STREAM_STATE_RESET;
+    }
+    mtx_unlock(&stream->mutex);
+
+    if (wtf_http3_stream_pin_handle(stream, &handle, &api)) {
+        api->StreamShutdown(
+            handle,
+            QUIC_STREAM_SHUTDOWN_FLAG_ABORT_SEND | QUIC_STREAM_SHUTDOWN_FLAG_ABORT_RECEIVE,
+            error_code);
+        wtf_http3_stream_unpin_handle(stream);
+    }
 }
 
 static bool wtf_http3_is_valid_session_id(uint64_t session_id)
@@ -193,24 +249,37 @@ static uint32_t wtf_http3_pending_connect_limit(const wtf_connection* conn)
 
 static bool wtf_http3_connect_processing_ready(const wtf_connection* conn)
 {
-    return conn && conn->local_settings.settings_sent && conn->peer_settings.settings_received
+    return conn && conn->local_settings.state == WTF_SETTINGS_EXCHANGED
+        && conn->peer_settings.state == WTF_SETTINGS_EXCHANGED
         && conn->selected_webtransport_draft != WTF_WEBTRANSPORT_DRAFT_NONE;
 }
 
 static void wtf_http3_clear_pending_connect_headers(wtf_http3_stream* stream)
 {
-    if (!stream || !stream->has_pending_connect_header_block) {
+    if (!stream) {
         return;
     }
 
-    free(stream->pending_connect_header_block);
-    stream->pending_connect_header_block = NULL;
-    stream->pending_connect_header_length = 0;
-    stream->has_pending_connect_header_block = false;
-
-    if (stream->connection && stream->connection->pending_connect_count > 0) {
-        stream->connection->pending_connect_count--;
+    wtf_connection* conn = stream->connection;
+    uint8_t* block = NULL;
+    if (conn) {
+        mtx_lock(&conn->streams_mutex);
+        block = stream->pending_connect_header_block;
+        if (block) {
+            stream->pending_connect_header_block = NULL;
+            stream->pending_connect_header_length = 0;
+            if (conn->pending_connect_count > 0) {
+                conn->pending_connect_count--;
+            }
+        }
+        mtx_unlock(&conn->streams_mutex);
+    } else {
+        block = stream->pending_connect_header_block;
+        stream->pending_connect_header_block = NULL;
+        stream->pending_connect_header_length = 0;
     }
+
+    free(block);
 }
 
 static bool wtf_http3_queue_connect_headers(wtf_http3_stream* stream, const uint8_t* data,
@@ -247,7 +316,6 @@ static bool wtf_http3_queue_connect_headers(wtf_http3_stream* stream, const uint
     } else {
         stream->pending_connect_header_block = copy;
         stream->pending_connect_header_length = length;
-        stream->has_pending_connect_header_block = true;
         conn->pending_connect_count++;
         queued = true;
     }
@@ -274,12 +342,20 @@ wtf_http3_stream* wtf_http3_stream_create(wtf_connection* conn, HQUIC quic_strea
     }
 
     memset(stream, 0, sizeof(*stream));
+    if (mtx_init(&stream->mutex, mtx_plain) != thrd_success) {
+        free(stream);
+        return NULL;
+    }
+
     atomic_init(&stream->ref_count, 1);
     stream->id = stream_id;
     stream->quic_stream = quic_stream;
     stream->connection = conn;
     stream->type = UINT64_MAX;
     stream->state = WTF_INTERNAL_STREAM_STATE_IDLE;
+    stream->mode = WTF_HTTP3_STREAM_MODE_UNDECIDED;
+    stream->capsule_state = WTF_CAPSULE_STATE_HEADER;
+    stream->draft02_datagrams = WTF_DRAFT02_DATAGRAMS_UNREGISTERED;
     wtf_connection_add_ref(conn);
 
     // Only add to streams map if it's not a placeholder stream
@@ -288,6 +364,7 @@ wtf_http3_stream* wtf_http3_stream_create(wtf_connection* conn, HQUIC quic_strea
         http3_stream_map_itr itr = http3_stream_map_insert(&conn->streams, stream_id, stream);
         if (http3_stream_map_is_end(itr)) {
             mtx_unlock(&conn->streams_mutex);
+            mtx_destroy(&stream->mutex);
             wtf_connection_release(conn);
             free(stream);
             return NULL;
@@ -306,39 +383,105 @@ void wtf_http3_stream_add_ref(wtf_http3_stream* stream)
     atomic_fetch_add_explicit(&stream->ref_count, 1, memory_order_relaxed);
 }
 
+bool wtf_http3_stream_pin_handle(wtf_http3_stream* stream, HQUIC* handle,
+                                 const QUIC_API_TABLE** api)
+{
+    if (!stream || !handle || !api) {
+        return false;
+    }
+
+    mtx_lock(&stream->mutex);
+    if (stream->state == WTF_INTERNAL_STREAM_STATE_DESTROYED || !stream->quic_stream
+        || !wtf_http3_conn_is_live(stream->connection) || !stream->connection->context
+        || !stream->connection->context->quic_api) {
+        mtx_unlock(&stream->mutex);
+        return false;
+    }
+    *handle = stream->quic_stream;
+    *api = stream->connection->context->quic_api;
+    stream->transport_users++;
+    wtf_http3_stream_add_ref(stream);
+    mtx_unlock(&stream->mutex);
+    return true;
+}
+
+void wtf_http3_stream_unpin_handle(wtf_http3_stream* stream)
+{
+    if (!stream) {
+        return;
+    }
+
+    HQUIC deferred = NULL;
+    QUIC_STREAM_CLOSE_FN close_fn = NULL;
+    mtx_lock(&stream->mutex);
+    if (stream->transport_users > 0 && --stream->transport_users == 0) {
+        deferred = stream->deferred_handle_close;
+        close_fn = stream->deferred_close_fn;
+        stream->deferred_handle_close = NULL;
+        stream->deferred_close_fn = NULL;
+    }
+    mtx_unlock(&stream->mutex);
+
+    if (deferred && close_fn) {
+        close_fn(deferred);
+    }
+    wtf_http3_stream_release(stream);
+}
+
 static void wtf_http3_stream_dispose(wtf_http3_stream* stream)
 {
     if (!stream) {
         return;
     }
 
-    if (stream->destroyed) {
+    HQUIC handle = NULL;
+    QUIC_STREAM_CLOSE_FN close_fn = NULL;
+    wtf_session* session = NULL;
+
+    mtx_lock(&stream->mutex);
+    if (stream->state == WTF_INTERNAL_STREAM_STATE_DESTROYED) {
+        mtx_unlock(&stream->mutex);
         return;
     }
-    stream->destroyed = true;
+    stream->state = WTF_INTERNAL_STREAM_STATE_DESTROYED;
+    handle = stream->quic_stream;
+    stream->quic_stream = NULL;
+    if (handle && stream->connection && stream->connection->context
+        && stream->connection->context->quic_api) {
+        close_fn = stream->connection->context->quic_api->StreamClose;
+        if (stream->transport_users > 0) {
+            stream->deferred_handle_close = handle;
+            stream->deferred_close_fn = close_fn;
+            handle = NULL;
+        }
+    } else {
+        handle = NULL;
+    }
+    session = stream->webtransport_session;
+    stream->webtransport_session = NULL;
+    mtx_unlock(&stream->mutex);
 
-    if (stream->quic_stream && stream->connection && stream->connection->context) {
-        stream->connection->context->quic_api->StreamClose(stream->quic_stream);
-        stream->quic_stream = NULL;
+    if (handle && close_fn) {
+        close_fn(handle);
     }
 
-    if (stream->header_buffer) {
-        free(stream->header_buffer);
-    }
     if (stream->buffered_data) {
         free(stream->buffered_data);
+        stream->buffered_data = NULL;
     }
     wtf_http3_clear_pending_connect_headers(stream);
     if (stream->capsule_buffer && stream->capsule_buffer != stream->capsule_inline) {
         free(stream->capsule_buffer);
+        stream->capsule_buffer = NULL;
     }
 
-    if (stream->webtransport_session) {
-        if (stream->webtransport_session->connect_stream == stream) {
-            stream->webtransport_session->connect_stream = NULL;
+    if (session) {
+        mtx_lock(&session->streams_mutex);
+        if (session->connect_stream == stream) {
+            session->connect_stream = NULL;
         }
-        wtf_session_release(stream->webtransport_session);
-        stream->webtransport_session = NULL;
+        mtx_unlock(&session->streams_mutex);
+        wtf_session_release(session);
     }
 }
 
@@ -355,6 +498,7 @@ void wtf_http3_stream_release(wtf_http3_stream* stream)
     wtf_http3_stream_dispose(stream);
     wtf_connection* conn = stream->connection;
     stream->connection = NULL;
+    mtx_destroy(&stream->mutex);
     free(stream);
     wtf_connection_release(conn);
 }
@@ -498,7 +642,7 @@ wtf_result_t wtf_connection_request_add_response_header(wtf_connection_request_h
     }
 
     mtx_lock(&handle->mutex);
-    if (handle->completed) {
+    if (handle->state != WTF_REQUEST_HANDLE_PENDING) {
         mtx_unlock(&handle->mutex);
         return WTF_ERROR_INVALID_STATE;
     }
@@ -515,11 +659,11 @@ wtf_result_t wtf_connection_request_complete(wtf_connection_request_handle_t* ha
     }
 
     mtx_lock(&handle->mutex);
-    if (handle->completed) {
+    if (handle->state != WTF_REQUEST_HANDLE_PENDING) {
         mtx_unlock(&handle->mutex);
         return WTF_ERROR_INVALID_STATE;
     }
-    handle->completed = true;
+    handle->state = WTF_REQUEST_HANDLE_COMPLETED;
     mtx_unlock(&handle->mutex);
 
     wtf_result_t result = wtf_http3_finish_connect_request(
@@ -530,14 +674,14 @@ wtf_result_t wtf_connection_request_complete(wtf_connection_request_handle_t* ha
 
 static void wtf_http3_stream_retire_transferred(wtf_http3_stream* stream)
 {
-    if (!stream || !stream->callback_transferred) {
+    if (!stream || stream->mode != WTF_HTTP3_STREAM_MODE_WEBTRANSPORT_TRANSFERRED) {
         return;
     }
 
     wtf_connection* conn = stream->connection;
     bool release_map_ref = false;
 
-    if (conn && !conn->destroyed && stream->id != UINT64_MAX) {
+    if (wtf_http3_conn_is_live(conn) && stream->id != UINT64_MAX) {
         mtx_lock(&conn->streams_mutex);
         http3_stream_map_itr itr = http3_stream_map_get(&conn->streams, stream->id);
         if (!http3_stream_map_is_end(itr) && itr.data->val == stream) {
@@ -696,35 +840,38 @@ static bool wtf_http3_validate_settings(wtf_connection* conn)
         return false;
     }
 
-    conn->webtransport_flow_control_enabled = false;
+    conn->flow_control = WTF_FLOW_CONTROL_DISABLED;
 
     switch (conn->selected_webtransport_draft) {
         case WTF_WEBTRANSPORT_DRAFT_15: {
-            if (conn->role == WTF_ENDPOINT_CLIENT && !conn->peer_settings.enable_connect_protocol) {
+            if (conn->role == WTF_ENDPOINT_CLIENT
+                && !wtf_settings_has_capability(&conn->peer_settings, WTF_CAP_CONNECT_PROTOCOL)) {
                 WTF_LOG_TRACE(conn->context, "settings",
                               "CONNECT protocol not enabled by draft-15 peer");
                 return false;
             }
 
-            if (!conn->peer_settings.h3_datagram_rfc_enabled) {
+            if (!wtf_settings_has_capability(&conn->peer_settings, WTF_CAP_H3_DATAGRAM_RFC)) {
                 WTF_LOG_TRACE(conn->context, "settings",
                               "RFC H3 datagrams not enabled by draft-15 peer");
                 return false;
             }
 
-            conn->webtransport_flow_control_enabled
-                = wtf_http3_has_initial_webtransport_credit(&conn->local_settings)
-                && wtf_http3_has_initial_webtransport_credit(&conn->peer_settings);
+            if (wtf_http3_has_initial_webtransport_credit(&conn->local_settings)
+                && wtf_http3_has_initial_webtransport_credit(&conn->peer_settings)) {
+                conn->flow_control = WTF_FLOW_CONTROL_ENABLED;
+            }
             return true;
         }
 
         case WTF_WEBTRANSPORT_DRAFT_07:
-            if (conn->role == WTF_ENDPOINT_CLIENT && !conn->peer_settings.enable_connect_protocol) {
+            if (conn->role == WTF_ENDPOINT_CLIENT
+                && !wtf_settings_has_capability(&conn->peer_settings, WTF_CAP_CONNECT_PROTOCOL)) {
                 WTF_LOG_TRACE(conn->context, "settings",
                               "CONNECT protocol not enabled by peer");
                 return false;
             }
-            if (!conn->peer_settings.h3_datagram_rfc_enabled) {
+            if (!wtf_settings_has_capability(&conn->peer_settings, WTF_CAP_H3_DATAGRAM_RFC)) {
                 WTF_LOG_TRACE(conn->context, "settings",
                               "RFC H3 datagrams not enabled by peer");
                 return false;
@@ -733,7 +880,8 @@ static bool wtf_http3_validate_settings(wtf_connection* conn)
 
         case WTF_WEBTRANSPORT_DRAFT_02:
             if (wtf_connection_uses_original_draft02(conn)
-                && !conn->peer_settings.h3_datagram_draft04_enabled) {
+                && !wtf_settings_has_capability(&conn->peer_settings,
+                                                WTF_CAP_H3_DATAGRAM_DRAFT04)) {
                 WTF_LOG_TRACE(conn->context, "settings",
                               "H3 datagrams not enabled by draft-02 peer");
                 return false;
@@ -773,7 +921,7 @@ static bool wtf_http3_process_pending_connects(wtf_connection* conn)
          !http3_stream_map_is_end(itr) && pending_count < ARRAYSIZE(pending);
          itr = http3_stream_map_next(itr)) {
         wtf_http3_stream* stream = itr.data->val;
-        if (stream && stream->has_pending_connect_header_block) {
+        if (stream && stream->pending_connect_header_block) {
             wtf_http3_stream_add_ref(stream);
             pending[pending_count++] = stream;
         }
@@ -782,6 +930,16 @@ static bool wtf_http3_process_pending_connects(wtf_connection* conn)
 
     for (size_t i = 0; i < pending_count; i++) {
         wtf_http3_stream* stream = pending[i];
+        mtx_lock(&stream->mutex);
+        bool terminated = wtf_http3_stream_is_terminated_state(stream->state);
+        mtx_unlock(&stream->mutex);
+
+        if (terminated) {
+            wtf_http3_clear_pending_connect_headers(stream);
+            wtf_http3_stream_release(stream);
+            continue;
+        }
+
         wtf_connect_request request = {0};
 
         WTF_LOG_DEBUG(conn->context, "connect",
@@ -836,7 +994,7 @@ static wtf_frame_result_t wtf_http3_process_settings_frame(wtf_http3_stream* str
 
     stream->connection->selected_webtransport_draft = wtf_draft_select(
         stream->connection->requested_webtransport_draft, &stream->connection->peer_settings,
-        stream->connection->reliable_reset_negotiated);
+        stream->connection->reliable_reset == WTF_RELIABLE_RESET_NEGOTIATED);
 
     if (!wtf_http3_validate_settings(stream->connection)) {
         WTF_LOG_ERROR(stream->connection->context, "settings",
@@ -845,7 +1003,7 @@ static wtf_frame_result_t wtf_http3_process_settings_frame(wtf_http3_stream* str
         return WTF_FRAME_RESULT_PROTOCOL_ERROR;
     }
 
-    stream->connection->peer_settings.settings_received = true;
+    stream->connection->peer_settings.state = WTF_SETTINGS_EXCHANGED;
 
     if (!wtf_qpack_init_encoder(stream->connection->context, &stream->connection->qpack)) {
         WTF_LOG_ERROR(stream->connection->context, "settings",
@@ -906,7 +1064,7 @@ static wtf_result_t wtf_http3_flush_qpack_encoder_stream(wtf_connection* conn)
     }
 
     mtx_lock(&conn->qpack.mutex);
-    if (!conn->qpack.initialized || conn->qpack.tsu_buf_sz == 0) {
+    if (conn->qpack.encoder_state != WTF_QPACK_ENCODER_READY || conn->qpack.tsu_buf_sz == 0) {
         mtx_unlock(&conn->qpack.mutex);
         wtf_http3_stream_release(encoder_stream);
         return WTF_SUCCESS;
@@ -932,9 +1090,18 @@ static wtf_result_t wtf_http3_flush_qpack_encoder_stream(wtf_connection* conn)
     conn->qpack.tsu_buf_sz = 0;
     mtx_unlock(&conn->qpack.mutex);
 
-    QUIC_STATUS status = conn->context->quic_api->StreamSend(
-        encoder_stream->quic_stream, (QUIC_BUFFER*)send_ctx->buffers, 1, QUIC_SEND_FLAG_NONE,
-        send_ctx);
+    HQUIC handle = NULL;
+    const QUIC_API_TABLE* api = NULL;
+    if (!wtf_http3_stream_pin_handle(encoder_stream, &handle, &api)) {
+        wtf_http3_requeue_qpack_encoder_data(conn, payload, length);
+        wtf_internal_send_context_destroy(send_ctx);
+        wtf_http3_stream_release(encoder_stream);
+        return WTF_ERROR_INVALID_STATE;
+    }
+
+    QUIC_STATUS status = api->StreamSend(
+        handle, (QUIC_BUFFER*)send_ctx->buffers, 1, QUIC_SEND_FLAG_NONE, send_ctx);
+    wtf_http3_stream_unpin_handle(encoder_stream);
 
     if (QUIC_FAILED(status)) {
         wtf_result_t result = wtf_quic_status_to_result(status);
@@ -981,10 +1148,8 @@ static wtf_frame_result_t wtf_http3_process_goaway_frame(wtf_http3_stream* strea
                  !session_map_is_end(itr) && session_index < session_count;
                  itr = session_map_next(itr)) {
                 wtf_session* session = itr.data->val;
-                if (session->state == WTF_SESSION_CONNECTED) {
-                    sessions[session_index++] = session;
-                    session->state = WTF_SESSION_DRAINING;
-                }
+                wtf_session_add_ref(session);
+                sessions[session_index++] = session;
             }
             session_count = session_index;
         } else {
@@ -995,17 +1160,34 @@ static wtf_frame_result_t wtf_http3_process_goaway_frame(wtf_http3_stream* strea
 
     for (size_t i = 0; i < session_count; i++) {
         wtf_session* session = sessions[i];
-        WTF_LOG_INFO(conn->context, "session", "Draining session %llu due to GOAWAY",
-                     (unsigned long long)session->id);
+        bool should_drain = false;
+        wtf_session_callback_t callback = NULL;
+        void* user_context = NULL;
 
-        wtf_session_send_capsule(session, WTF_CAPSULE_DRAIN_WEBTRANSPORT_SESSION, NULL, 0);
-
-        if (session->callback) {
-            wtf_session_event_t event = {.type = WTF_SESSION_EVENT_DRAINING,
-                                         .session = (wtf_session_t*)session,
-                                         .user_context = session->user_context};
-            session->callback(&event);
+        mtx_lock(&session->streams_mutex);
+        if (session->state == WTF_SESSION_CONNECTED) {
+            session->state = WTF_SESSION_DRAINING;
+            callback = session->callback;
+            user_context = session->user_context;
+            should_drain = true;
         }
+        mtx_unlock(&session->streams_mutex);
+
+        if (should_drain) {
+            WTF_LOG_INFO(conn->context, "session", "Draining session %llu due to GOAWAY",
+                         (unsigned long long)session->id);
+
+            wtf_session_send_capsule(session, WTF_CAPSULE_DRAIN_WEBTRANSPORT_SESSION, NULL, 0);
+
+            if (callback) {
+                wtf_session_event_t event = {.type = WTF_SESSION_EVENT_DRAINING,
+                                             .session = (wtf_session_t*)session,
+                                             .user_context = user_context};
+                callback(&event);
+            }
+        }
+
+        wtf_session_release(session);
     }
 
     free(sessions);
@@ -1023,7 +1205,7 @@ static wtf_capsule_parse_result_t wtf_http3_parse_capsule(wtf_http3_stream* stre
     size_t offset = 0;
     *consumed = 0;
 
-    if (!stream->capsule_header_complete) {
+    if (stream->capsule_state == WTF_CAPSULE_STATE_HEADER) {
         bool complete = false;
         while (offset < length && stream->capsule_header_length < sizeof(stream->capsule_header)) {
             stream->capsule_header[stream->capsule_header_length++] = data[offset++];
@@ -1044,7 +1226,7 @@ static wtf_capsule_parse_result_t wtf_http3_parse_capsule(wtf_http3_stream* stre
             return WTF_CAPSULE_PARSE_NEED_MORE_DATA;
         }
 
-        stream->capsule_header_complete = true;
+        stream->capsule_state = WTF_CAPSULE_STATE_PAYLOAD;
         stream->capsule_bytes_read = 0;
 
         if (stream->capsule_length > 0) {
@@ -1086,7 +1268,7 @@ static wtf_capsule_parse_result_t wtf_http3_parse_capsule(wtf_http3_stream* stre
         capsule->length = stream->capsule_length;
         capsule->data = stream->capsule_buffer;
 
-        stream->capsule_header_complete = false;
+        stream->capsule_state = WTF_CAPSULE_STATE_HEADER;
         stream->capsule_header_length = 0;
         stream->capsule_length = 0;
         stream->capsule_bytes_read = 0;
@@ -1103,7 +1285,7 @@ static bool wtf_http3_register_draft02_datagrams(wtf_http3_stream* stream,
 {
     wtf_connection* conn = stream->connection;
     bool draft02 = wtf_connection_uses_original_draft02(conn);
-    if (conn->peer_settings.settings_received && !draft02) {
+    if (conn->peer_settings.state == WTF_SETTINGS_EXCHANGED && !draft02) {
         return true;
     }
 
@@ -1116,10 +1298,10 @@ static bool wtf_http3_register_draft02_datagrams(wtf_http3_stream* stream,
     }
 
     mtx_lock(&conn->sessions_mutex);
-    stream->draft02_datagrams_registered = true;
+    stream->draft02_datagrams = WTF_DRAFT02_DATAGRAMS_REGISTERED;
     session_map_itr itr = session_map_get(&conn->sessions, stream->id);
     if (!session_map_is_end(itr)) {
-        atomic_store_explicit(&itr.data->val->draft02_datagrams_registered, true,
+        atomic_store_explicit(&itr.data->val->draft02_datagrams, WTF_DRAFT02_DATAGRAMS_REGISTERED,
                               memory_order_release);
     }
     mtx_unlock(&conn->sessions_mutex);
@@ -1130,13 +1312,27 @@ static wtf_frame_result_t wtf_http3_process_webtransport_capsules(
     wtf_http3_stream* stream, const uint8_t* data, size_t length)
 {
     wtf_connection* conn = stream->connection;
+    mtx_lock(&stream->mutex);
     wtf_session* session = stream->webtransport_session;
-    bool active = session && (session->state == WTF_SESSION_CONNECTED
-                              || session->state == WTF_SESSION_DRAINING);
+    if (session) {
+        wtf_session_add_ref(session);
+    }
+    mtx_unlock(&stream->mutex);
+
+    bool active = false;
+    if (session) {
+        mtx_lock(&session->streams_mutex);
+        active = session->state == WTF_SESSION_CONNECTED || session->state == WTF_SESSION_DRAINING;
+        mtx_unlock(&session->streams_mutex);
+    }
     bool waiting_for_draft02_session = !session && conn->role == WTF_ENDPOINT_SERVER
-        && (stream->flags & WTF_HTTP3_STREAM_FLAG_CONNECT_HEADERS_COMPLETE) != 0
-        && (!conn->peer_settings.settings_received || wtf_connection_uses_original_draft02(conn));
+        && stream->mode == WTF_HTTP3_STREAM_MODE_CONNECT_HEADERS_DONE
+        && (conn->peer_settings.state != WTF_SETTINGS_EXCHANGED
+            || wtf_connection_uses_original_draft02(conn));
     if (!active && !waiting_for_draft02_session) {
+        if (session) {
+            wtf_session_release(session);
+        }
         return WTF_FRAME_RESULT_SUCCESS;
     }
 
@@ -1147,6 +1343,9 @@ static wtf_frame_result_t wtf_http3_process_webtransport_capsules(
         wtf_capsule_parse_result_t result = wtf_http3_parse_capsule(
             stream, data + offset, length - offset, &capsule, &consumed);
         if (result == WTF_CAPSULE_PARSE_ERROR || consumed == 0) {
+            if (session) {
+                wtf_session_release(session);
+            }
             return WTF_FRAME_RESULT_INVALID_FRAME;
         }
         offset += consumed;
@@ -1158,9 +1357,15 @@ static wtf_frame_result_t wtf_http3_process_webtransport_capsules(
                 free(capsule.data);
             }
             if (!processed) {
+                if (session) {
+                    wtf_session_release(session);
+                }
                 return WTF_FRAME_RESULT_PROTOCOL_ERROR;
             }
         }
+    }
+    if (session) {
+        wtf_session_release(session);
     }
     return WTF_FRAME_RESULT_SUCCESS;
 }
@@ -1173,7 +1378,7 @@ static wtf_frame_result_t wtf_http3_process_headers_frame(wtf_http3_stream* stre
     // HEADERS frames should only be processed on bidirectional streams (CONNECT requests)
     if (!WTF_STREAM_IS_UNIDIRECTIONAL(stream->id)) {
         if (stream->connection->role == WTF_ENDPOINT_CLIENT) {
-            if ((stream->flags & WTF_HTTP3_STREAM_FLAG_CLIENT_CONNECT) == 0) {
+            if (!wtf_http3_stream_is_client_connect(stream->mode)) {
                 WTF_LOG_ERROR(stream->connection->context, "http3",
                               "Unexpected response HEADERS on non-CONNECT client stream %llu",
                               (unsigned long long)stream->id);
@@ -1192,7 +1397,7 @@ static wtf_frame_result_t wtf_http3_process_headers_frame(wtf_http3_stream* stre
             return processed ? WTF_FRAME_RESULT_SUCCESS : WTF_FRAME_RESULT_PROTOCOL_ERROR;
         }
 
-        stream->flags |= WTF_HTTP3_STREAM_FLAG_CONNECT_HEADERS_COMPLETE;
+        stream->mode = WTF_HTTP3_STREAM_MODE_CONNECT_HEADERS_DONE;
         if (!wtf_http3_connect_processing_ready(stream->connection)) {
             return wtf_http3_queue_connect_headers(stream, data, length)
                 ? WTF_FRAME_RESULT_SUCCESS
@@ -1225,9 +1430,9 @@ static uint64_t wtf_http3_check_frame_type(const wtf_http3_stream* stream, uint6
 
     const wtf_connection* conn = stream->connection;
     bool control = stream->type == WTF_STREAM_TYPE_CONTROL;
-    bool settings_received = conn->peer_settings.settings_received;
-    bool connect_headers_complete = (stream->flags & WTF_HTTP3_STREAM_FLAG_CONNECT_HEADERS_COMPLETE)
-        != 0;
+    bool settings_received = conn->peer_settings.state == WTF_SETTINGS_EXCHANGED;
+    bool connect_headers_complete = stream->mode == WTF_HTTP3_STREAM_MODE_CONNECT_HEADERS_DONE
+        || stream->mode == WTF_HTTP3_STREAM_MODE_CLIENT_CONNECT_ESTABLISHED;
     if (control && !settings_received && type != WTF_FRAME_SETTINGS) {
         return WTF_H3_MISSING_SETTINGS;
     }
@@ -1424,34 +1629,22 @@ static void wtf_http3_client_fail_session(wtf_http3_stream* stream, wtf_result_t
                                           const char* reason,
                                           const wtf_connect_response* response)
 {
-    if (!stream || !stream->webtransport_session) {
+    if (!stream) {
         return;
     }
 
+    mtx_lock(&stream->mutex);
     wtf_session* session = stream->webtransport_session;
-    if (session->state == WTF_SESSION_CLOSED) {
+    if (session) {
+        wtf_session_add_ref(session);
+    }
+    mtx_unlock(&stream->mutex);
+
+    if (!session) {
         return;
     }
 
-    wtf_session_add_ref(session);
-    session->state = WTF_SESSION_CLOSED;
-    wtf_session_retire(session);
-
-    if (session->callback) {
-        wtf_session_event_t event = {
-            .type = WTF_SESSION_EVENT_DISCONNECTED,
-            .session = (wtf_session_t*)session,
-            .user_context = session->user_context,
-            .disconnected = {
-                .error_code = (uint32_t)result,
-                .reason = reason,
-                .status_code = response ? response->status_code : 0,
-                .headers = response ? response->headers : NULL,
-                .header_count = response ? response->header_count : 0,
-            },
-        };
-        session->callback(&event);
-    }
+    wtf_session_shutdown_with_response(session, (uint32_t)result, reason, response);
     wtf_session_release(session);
 }
 
@@ -1479,8 +1672,8 @@ static wtf_result_t wtf_http3_encode_connect_request(wtf_http3_stream* stream,
     uint32_t header_block_len = 0;
 
     mtx_lock(&conn->qpack.mutex);
-    if (!conn->qpack.initialized || lsqpack_enc_start_header(&conn->qpack.encoder, 0, stream->id)
-                                      != 0) {
+    if (conn->qpack.encoder_state != WTF_QPACK_ENCODER_READY
+        || lsqpack_enc_start_header(&conn->qpack.encoder, 0, stream->id) != 0) {
         mtx_unlock(&conn->qpack.mutex);
         return WTF_ERROR_INVALID_STATE;
     }
@@ -1589,7 +1782,10 @@ static bool wtf_http3_client_create_session_for_stream(wtf_http3_stream* stream)
     }
 
     wtf_connection* conn = stream->connection;
+    mtx_lock(&stream->mutex);
     wtf_session* session = stream->webtransport_session;
+    mtx_unlock(&stream->mutex);
+
     if (!session) {
         session = wtf_session_create(conn, stream);
         if (!session) {
@@ -1598,25 +1794,29 @@ static bool wtf_http3_client_create_session_for_stream(wtf_http3_stream* stream)
 
         session->callback = conn->session_callback;
         session->user_context = conn->user_context;
+        mtx_lock(&stream->mutex);
         stream->webtransport_session = session;
         wtf_session_add_ref(session);
+        mtx_unlock(&stream->mutex);
     }
 
     if (stream->id == UINT64_MAX) {
         return false;
     }
 
+    mtx_lock(&session->streams_mutex);
     session->id = stream->id;
     session->connect_stream = stream;
+    mtx_unlock(&session->streams_mutex);
 
     mtx_lock(&conn->sessions_mutex);
-    session_map_itr existing = session_map_get(&conn->sessions, session->id);
+    session_map_itr existing = session_map_get(&conn->sessions, stream->id);
     if (!session_map_is_end(existing)) {
         mtx_unlock(&conn->sessions_mutex);
         return existing.data->val == session;
     }
 
-    session_map_itr itr = session_map_insert(&conn->sessions, session->id, session);
+    session_map_itr itr = session_map_insert(&conn->sessions, stream->id, session);
     if (session_map_is_end(itr)) {
         mtx_unlock(&conn->sessions_mutex);
         return false;
@@ -1628,7 +1828,7 @@ static bool wtf_http3_client_create_session_for_stream(wtf_http3_stream* stream)
 static uint32_t wtf_http3_session_limit(const wtf_connection* conn)
 {
     if (conn->selected_webtransport_draft == WTF_WEBTRANSPORT_DRAFT_15
-        && !conn->webtransport_flow_control_enabled) {
+        && conn->flow_control != WTF_FLOW_CONTROL_ENABLED) {
         return 1;
     }
     if (conn->selected_webtransport_draft == WTF_WEBTRANSPORT_DRAFT_07
@@ -1660,7 +1860,7 @@ wtf_result_t wtf_http3_client_open_session(wtf_client* client, wtf_session** out
         mtx_unlock(&client->mutex);
         return WTF_ERROR_INVALID_STATE;
     }
-    if ((client->flags & WTF_CLIENT_FLAG_TRANSPORT_READY) != 0
+    if (client->transport_state == WTF_CLIENT_TRANSPORT_READY
         && client->started_session_count >= wtf_http3_session_limit(conn)) {
         mtx_unlock(&client->mutex);
         return WTF_ERROR_REJECTED;
@@ -1677,7 +1877,7 @@ wtf_result_t wtf_http3_client_open_session(wtf_client* client, wtf_session** out
         mtx_unlock(&client->mutex);
         return WTF_ERROR_OUT_OF_MEMORY;
     }
-    stream->flags |= WTF_HTTP3_STREAM_FLAG_CLIENT_CONNECT;
+    stream->mode = WTF_HTTP3_STREAM_MODE_CLIENT_CONNECT;
 
     wtf_session* session = wtf_session_create(conn, stream);
     if (!session) {
@@ -1698,7 +1898,7 @@ wtf_result_t wtf_http3_client_open_session(wtf_client* client, wtf_session** out
     wtf_session_add_ref(session);
 
     mtx_lock(&client->mutex);
-    bool ready = (client->flags & WTF_CLIENT_FLAG_TRANSPORT_READY) != 0;
+    bool ready = client->transport_state == WTF_CLIENT_TRANSPORT_READY;
     bool closing = client->state == WTF_CLIENT_CLOSING || client->state == WTF_CLIENT_CLOSED;
     if (!ready && !closing) {
         stream->next_client_pending_connect = NULL;
@@ -1750,14 +1950,22 @@ static wtf_result_t wtf_http3_client_send_connect_request(wtf_http3_stream* stre
         return context_result;
     }
 
-    QUIC_STATUS quic_status = stream->connection->context->quic_api->StreamSend(
-        stream->quic_stream, (QUIC_BUFFER*)send_ctx->buffers, 1, QUIC_SEND_FLAG_NONE, send_ctx);
+    HQUIC handle = NULL;
+    const QUIC_API_TABLE* api = NULL;
+    if (!wtf_http3_stream_pin_handle(stream, &handle, &api)) {
+        wtf_internal_send_context_destroy(send_ctx);
+        return WTF_ERROR_INVALID_STATE;
+    }
+
+    QUIC_STATUS quic_status = api->StreamSend(
+        handle, (QUIC_BUFFER*)send_ctx->buffers, 1, QUIC_SEND_FLAG_NONE, send_ctx);
+    wtf_http3_stream_unpin_handle(stream);
     if (QUIC_FAILED(quic_status)) {
         wtf_internal_send_context_destroy(send_ctx);
         return wtf_quic_status_to_result(quic_status);
     }
 
-    stream->flags |= WTF_HTTP3_STREAM_FLAG_CLIENT_CONNECT_SENT;
+    stream->mode = WTF_HTTP3_STREAM_MODE_CLIENT_CONNECT_SENT;
     WTF_LOG_INFO(stream->connection->context, "connect",
                  "Client CONNECT sent on stream %llu using draft-%02u",
                  (unsigned long long)stream->id,
@@ -1769,29 +1977,51 @@ static wtf_result_t wtf_http3_client_start_connect_stream(wtf_http3_stream* stre
 {
     wtf_connection* conn = stream->connection;
     wtf_client* client = conn->client;
+    enum {
+        WTF_START_CONNECT_OK,
+        WTF_START_CONNECT_CLOSING,
+        WTF_START_CONNECT_LIMIT
+    } decision = WTF_START_CONNECT_OK;
+
     mtx_lock(&client->mutex);
-    bool closing = client->state == WTF_CLIENT_CLOSING || client->state == WTF_CLIENT_CLOSED;
-    bool at_limit = client->started_session_count >= wtf_http3_session_limit(conn);
-    if (!closing && !at_limit) {
+    if (client->state == WTF_CLIENT_CLOSING || client->state == WTF_CLIENT_CLOSED) {
+        decision = WTF_START_CONNECT_CLOSING;
+    } else if (client->started_session_count >= wtf_http3_session_limit(conn)) {
+        decision = WTF_START_CONNECT_LIMIT;
+    } else if (stream->webtransport_session
+               && stream->webtransport_session->membership == WTF_SESSION_MEMBERSHIP_ACTIVE) {
         client->started_session_count++;
-        stream->webtransport_session->client_connect_started = true;
+        stream->webtransport_session->membership = WTF_SESSION_MEMBERSHIP_CLIENT_STARTED;
+    } else {
+        decision = WTF_START_CONNECT_CLOSING;
     }
     mtx_unlock(&client->mutex);
-    if (closing) {
+
+    if (decision == WTF_START_CONNECT_CLOSING) {
         wtf_http3_client_fail_session(stream, WTF_ERROR_CONNECTION_ABORTED,
                                       "Connection shutdown", NULL);
         return WTF_ERROR_CONNECTION_ABORTED;
     }
-    if (at_limit) {
+    if (decision == WTF_START_CONNECT_LIMIT) {
         wtf_http3_client_fail_session(stream, WTF_ERROR_REJECTED,
                                       "WebTransport session limit reached", NULL);
         return WTF_ERROR_REJECTED;
     }
 
+    HQUIC quic_connection = NULL;
+    const QUIC_API_TABLE* api = NULL;
+    bool conn_pinned = false;
+    if (!wtf_connection_pin_transport(conn, &quic_connection, &api, &conn_pinned)) {
+        wtf_http3_client_fail_session(stream, WTF_ERROR_CONNECTION_ABORTED,
+                                      "Connection shutdown", NULL);
+        return WTF_ERROR_CONNECTION_ABORTED;
+    }
+
     HQUIC quic_stream = NULL;
-    QUIC_STATUS status = conn->context->quic_api->StreamOpen(
-        conn->quic_connection, QUIC_STREAM_OPEN_FLAG_NONE, wtf_http3_stream_callback, stream,
+    QUIC_STATUS status = api->StreamOpen(
+        quic_connection, QUIC_STREAM_OPEN_FLAG_NONE, wtf_http3_stream_callback, stream,
         &quic_stream);
+    wtf_connection_unpin_transport(conn, api->ConnectionClose, conn_pinned);
     if (QUIC_FAILED(status)) {
         wtf_result_t result = wtf_quic_status_to_result(status);
         WTF_LOG_ERROR(conn->context, "connect", "Client CONNECT StreamOpen failed: 0x%x", status);
@@ -1799,9 +2029,11 @@ static wtf_result_t wtf_http3_client_start_connect_stream(wtf_http3_stream* stre
         return result;
     }
 
+    mtx_lock(&stream->mutex);
     stream->quic_stream = quic_stream;
+    mtx_unlock(&stream->mutex);
 
-    status = conn->context->quic_api->StreamStart(quic_stream, QUIC_STREAM_START_FLAG_NONE);
+    status = api->StreamStart(quic_stream, QUIC_STREAM_START_FLAG_NONE);
     if (QUIC_FAILED(status) && status != QUIC_STATUS_PENDING) {
         wtf_result_t result = wtf_quic_status_to_result(status);
         WTF_LOG_ERROR(conn->context, "connect", "Client CONNECT StreamStart failed: 0x%x",
@@ -1844,14 +2076,32 @@ bool wtf_http3_client_drain_pending_connects(wtf_connection* conn)
 static bool wtf_http3_process_connect_response(wtf_http3_stream* stream,
                                                wtf_connect_response* response)
 {
-    if (!stream || !stream->connection || !stream->connection->client || !response
-        || !stream->webtransport_session
-        || stream->webtransport_session->state != WTF_SESSION_HANDSHAKING) {
+    if (!stream || !stream->connection || !stream->connection->client || !response) {
+        return false;
+    }
+
+    mtx_lock(&stream->mutex);
+    wtf_session* session = stream->webtransport_session;
+    if (session) {
+        wtf_session_add_ref(session);
+    }
+    mtx_unlock(&stream->mutex);
+
+    if (!session) {
+        return false;
+    }
+
+    mtx_lock(&session->streams_mutex);
+    wtf_session_state_t session_state = session->state;
+    mtx_unlock(&session->streams_mutex);
+    wtf_session_release(session);
+
+    if (session_state != WTF_SESSION_HANDSHAKING) {
         return false;
     }
 
     wtf_connection* conn = stream->connection;
-    if (!response->valid || response->status_code == 101) {
+    if (response->validity != WTF_HEADERS_VALID || response->status_code == 101) {
         wtf_http3_client_fail_session(stream, WTF_ERROR_PROTOCOL_VIOLATION,
                                       "Invalid CONNECT response", response);
         return false;
@@ -1868,7 +2118,7 @@ static bool wtf_http3_process_connect_response(wtf_http3_stream* stream,
         return true;
     }
 
-    stream->flags |= WTF_HTTP3_STREAM_FLAG_CONNECT_HEADERS_COMPLETE;
+    stream->mode = WTF_HTTP3_STREAM_MODE_CLIENT_CONNECT_ESTABLISHED;
     if (conn->selected_webtransport_draft == WTF_WEBTRANSPORT_DRAFT_02
         && (!response->draft_header
             || strcmp(response->draft_header, WTF_WEBTRANSPORT_DRAFT02_RESPONSE_VALUE) != 0)) {
@@ -1911,8 +2161,8 @@ static wtf_result_t wtf_http3_encode_response(wtf_http3_stream* stream, uint16_t
     uint32_t header_data_len = 0;
     bool encode_ok = false;
 
-    if (conn->qpack.initialized) {
-        mtx_lock(&conn->qpack.mutex);
+    mtx_lock(&conn->qpack.mutex);
+    if (conn->qpack.encoder_state == WTF_QPACK_ENCODER_READY) {
         char status_value[4];
         snprintf(status_value, sizeof(status_value), "%u", status_code);
 
@@ -2021,8 +2271,8 @@ static wtf_result_t wtf_http3_encode_response(wtf_http3_stream* stream, uint16_t
                 }
             }
         }
-        mtx_unlock(&conn->qpack.mutex);
     }
+    mtx_unlock(&conn->qpack.mutex);
 
     if (!encode_ok || header_data_len == 0) {
         free(data);
@@ -2075,8 +2325,16 @@ static wtf_result_t wtf_http3_send_response(wtf_http3_stream* stream, uint16_t s
         return context_result;
     }
 
-    QUIC_STATUS quic_status = stream->connection->context->quic_api->StreamSend(
-        stream->quic_stream, (QUIC_BUFFER*)send_ctx->buffers, 1, QUIC_SEND_FLAG_NONE, send_ctx);
+    HQUIC handle = NULL;
+    const QUIC_API_TABLE* api = NULL;
+    if (!wtf_http3_stream_pin_handle(stream, &handle, &api)) {
+        wtf_internal_send_context_destroy(send_ctx);
+        return WTF_ERROR_INVALID_STATE;
+    }
+
+    QUIC_STATUS quic_status = api->StreamSend(
+        handle, (QUIC_BUFFER*)send_ctx->buffers, 1, QUIC_SEND_FLAG_NONE, send_ctx);
+    wtf_http3_stream_unpin_handle(stream);
 
     if (QUIC_FAILED(quic_status)) {
         WTF_LOG_ERROR(stream->connection->context, "connect", "StreamSend failed: 0x%x",
@@ -2091,11 +2349,21 @@ static wtf_result_t wtf_http3_send_response(wtf_http3_stream* stream, uint16_t s
 static wtf_result_t wtf_session_establish(wtf_http3_stream* stream,
                                           const wtf_connect_response* response)
 {
-    if (!stream || !stream->webtransport_session) {
+    if (!stream) {
         return WTF_ERROR_INVALID_STATE;
     }
 
+    mtx_lock(&stream->mutex);
     wtf_session* session = stream->webtransport_session;
+    if (session) {
+        wtf_session_add_ref(session);
+    }
+    mtx_unlock(&stream->mutex);
+
+    if (!session) {
+        return WTF_ERROR_INVALID_STATE;
+    }
+
     wtf_connection* conn = stream->connection;
     if (conn->role == WTF_ENDPOINT_CLIENT && wtf_connection_uses_original_draft02(conn)) {
         uint8_t body[8];
@@ -2103,36 +2371,50 @@ static wtf_result_t wtf_session_establish(wtf_http3_stream* stream,
         wtf_result_t result = wtf_session_send_capsule(
             session, WTF_DRAFT02_REGISTER_DATAGRAM, body, (size_t)(end - body));
         if (result != WTF_SUCCESS) {
+            wtf_session_release(session);
             return result;
         }
-        atomic_store_explicit(&session->draft02_datagrams_registered, true, memory_order_release);
+        atomic_store_explicit(&session->draft02_datagrams, WTF_DRAFT02_DATAGRAMS_REGISTERED,
+                              memory_order_release);
     }
+
+    wtf_session_callback_t callback = NULL;
+    void* user_context = NULL;
     mtx_lock(&session->streams_mutex);
-    session->remote_max_streams_bidi = stream->connection->peer_settings.wt_initial_max_streams_bidi;
-    session->remote_max_streams_uni = stream->connection->peer_settings.wt_initial_max_streams_uni;
-    session->remote_max_data = stream->connection->peer_settings.wt_initial_max_data;
-    mtx_unlock(&session->streams_mutex);
-    session->state = WTF_SESSION_CONNECTED;
+    if (atomic_load_explicit(&session->lifecycle, memory_order_acquire) != WTF_LIFECYCLE_LIVE
+        || session->state != WTF_SESSION_HANDSHAKING) {
+        mtx_unlock(&session->streams_mutex);
+        wtf_session_release(session);
+        return WTF_ERROR_INVALID_STATE;
+    }
+    session->remote_max_streams_bidi = conn->peer_settings.wt_initial_max_streams_bidi;
+    session->remote_max_streams_uni = conn->peer_settings.wt_initial_max_streams_uni;
+    session->remote_max_data = conn->peer_settings.wt_initial_max_data;
     session->id = stream->id;
+    session->state = WTF_SESSION_CONNECTED;
+    callback = session->callback;
+    user_context = session->user_context;
+    mtx_unlock(&session->streams_mutex);
 
-    WTF_LOG_INFO(stream->connection->context, "webtransport",
+    WTF_LOG_INFO(conn->context, "webtransport",
                  "WebTransport session %llu established on CONNECT stream %llu",
-                 (unsigned long long)session->id, (unsigned long long)stream->id);
+                 (unsigned long long)stream->id, (unsigned long long)stream->id);
 
-    if (session->callback) {
+    if (callback) {
         wtf_session_event_t event = {
             .type = WTF_SESSION_EVENT_CONNECTED,
             .session = (wtf_session_t*)session,
-            .user_context = session->user_context,
+            .user_context = user_context,
             .connected = {
                 .status_code = response ? response->status_code : 0,
                 .headers = response ? response->headers : NULL,
                 .header_count = response ? response->header_count : 0,
             },
         };
-        session->callback(&event);
+        callback(&event);
     }
 
+    wtf_session_release(session);
     return WTF_SUCCESS;
 }
 
@@ -2145,6 +2427,19 @@ static wtf_result_t wtf_http3_finish_connect_request(
     }
 
     wtf_connection* conn = stream->connection;
+    if (!wtf_http3_conn_is_live(conn) || wtf_http3_conn_failed(conn)) {
+        return WTF_ERROR_INVALID_STATE;
+    }
+
+    mtx_lock(&stream->mutex);
+    bool stream_open = stream->quic_stream != NULL
+        && !wtf_http3_stream_is_terminated_state(stream->state)
+        && stream->webtransport_session == NULL;
+    mtx_unlock(&stream->mutex);
+    if (!stream_open) {
+        return WTF_ERROR_INVALID_STATE;
+    }
+
     if (decision == WTF_CONNECTION_REJECT) {
         WTF_LOG_INFO(conn->context, "connect", "Connection rejected by validator");
         return wtf_http3_send_response(stream, 403, response);
@@ -2177,21 +2472,47 @@ static wtf_result_t wtf_http3_finish_connect_request(
         wtf_session_destroy(session);
         return wtf_http3_send_response(stream, 500, NULL);
     }
-    atomic_store_explicit(&session->draft02_datagrams_registered,
-                          stream->draft02_datagrams_registered, memory_order_release);
+    atomic_store_explicit(&session->draft02_datagrams, (int)stream->draft02_datagrams,
+                          memory_order_release);
     mtx_unlock(&conn->sessions_mutex);
 
-    stream->webtransport_session = session;
-    wtf_session_add_ref(session);
+    mtx_lock(&stream->mutex);
+    bool attached = stream->quic_stream != NULL
+        && !wtf_http3_stream_is_terminated_state(stream->state)
+        && stream->webtransport_session == NULL;
+    if (attached) {
+        stream->webtransport_session = session;
+        wtf_session_add_ref(session);
+    }
+    mtx_unlock(&stream->mutex);
+
+    if (!attached) {
+        mtx_lock(&conn->sessions_mutex);
+        session_map_erase(&conn->sessions, session->id);
+        session->membership = WTF_SESSION_MEMBERSHIP_RETIRED;
+        mtx_unlock(&conn->sessions_mutex);
+        wtf_session_destroy(session);
+        return WTF_ERROR_INVALID_STATE;
+    }
 
     wtf_result_t response_result = wtf_http3_send_response(stream, 200, response);
     if (response_result != WTF_SUCCESS) {
         WTF_LOG_ERROR(conn->context, "connect", "Failed to send CONNECT response");
         mtx_lock(&conn->sessions_mutex);
         session_map_erase(&conn->sessions, session->id);
+        session->membership = WTF_SESSION_MEMBERSHIP_RETIRED;
         mtx_unlock(&conn->sessions_mutex);
-        stream->webtransport_session = NULL;
-        wtf_session_release(session);
+
+        bool release_stream_ref = false;
+        mtx_lock(&stream->mutex);
+        if (stream->webtransport_session == session) {
+            stream->webtransport_session = NULL;
+            release_stream_ref = true;
+        }
+        mtx_unlock(&stream->mutex);
+        if (release_stream_ref) {
+            wtf_session_release(session);
+        }
         wtf_session_destroy(session);
         return response_result;
     }
@@ -2224,7 +2545,7 @@ static bool wtf_http3_process_complete_connect_request(wtf_http3_stream* stream,
         goto cleanup;
     }
 
-    if (!request->valid) {
+    if (request->validity != WTF_HEADERS_VALID) {
         WTF_LOG_ERROR(conn->context, "connect", "Invalid CONNECT request");
         wtf_http3_send_response(stream, 400, NULL);
         goto cleanup;
@@ -2337,7 +2658,9 @@ static bool wtf_http3_parse_uni_stream_type(wtf_http3_stream* stream, const uint
 
     stream->type = stream_type;
     *offset = type_offset;
-    stream->is_webtransport = stream_type == WTF_STREAM_TYPE_UNI_WEBTRANSPORT_STREAM;
+    stream->mode = stream_type == WTF_STREAM_TYPE_UNI_WEBTRANSPORT_STREAM
+        ? WTF_HTTP3_STREAM_MODE_WEBTRANSPORT_PENDING
+        : WTF_HTTP3_STREAM_MODE_HTTP3;
     WTF_LOG_DEBUG(conn->context, "http3", "Peer unidirectional stream %llu has type %llu",
                   (unsigned long long)stream->id, (unsigned long long)stream_type);
     return true;
@@ -2373,14 +2696,14 @@ static wtf_frame_result_t wtf_http3_read_webtransport_prefix(
     wtf_http3_stream* stream, const uint8_t* data, uint32_t length, uint32_t* offset)
 {
     size_t end = *offset;
-    bool read_signal = !stream->is_webtransport;
+    bool read_signal = stream->mode == WTF_HTTP3_STREAM_MODE_UNDECIDED;
     if (read_signal) {
         wtf_varint_t signal;
         if (!wtf_varint_decode(length, data, &end, &signal)) {
             return WTF_FRAME_RESULT_NEED_MORE_DATA;
         }
         if (signal != WTF_FRAME_BIDIR_WEBTRANSPORT_STREAM) {
-            stream->flags |= WTF_HTTP3_STREAM_FLAG_BIDI_HTTP3;
+            stream->mode = WTF_HTTP3_STREAM_MODE_HTTP3;
             return WTF_FRAME_RESULT_SUCCESS;
         }
     }
@@ -2395,7 +2718,7 @@ static wtf_frame_result_t wtf_http3_read_webtransport_prefix(
         return WTF_FRAME_RESULT_PROTOCOL_ERROR;
     }
 
-    stream->is_webtransport = true;
+    stream->mode = WTF_HTTP3_STREAM_MODE_WEBTRANSPORT_PENDING;
     *offset = (uint32_t)end;
 
     wtf_session* session = wtf_connection_find_session(stream->connection, session_id);
@@ -2412,7 +2735,9 @@ static wtf_frame_result_t wtf_http3_read_webtransport_prefix(
         return WTF_FRAME_RESULT_PROTOCOL_ERROR;
     }
 
+    mtx_lock(&stream->mutex);
     stream->webtransport_session = session;
+    mtx_unlock(&stream->mutex);
     return WTF_FRAME_RESULT_SUCCESS;
 }
 
@@ -2455,7 +2780,7 @@ static bool wtf_http3_process_stream_receive(wtf_http3_stream* stream, const QUI
     uint32_t offset = 0;
 
     if (!data || length == 0) {
-        if (fin && stream->is_webtransport) {
+        if (fin && wtf_http3_stream_is_webtransport(stream->mode)) {
             wtf_http3_deliver_webtransport_data(stream, NULL, 0, true);
         }
         return true;
@@ -2476,9 +2801,11 @@ static bool wtf_http3_process_stream_receive(wtf_http3_stream* stream, const QUI
 
     bool peer_initiated = WTF_STREAM_IS_CLIENT_INITIATED(stream->id)
         == (stream->connection->role == WTF_ENDPOINT_SERVER);
-    bool read_bidi_prefix = !unidirectional && peer_initiated && !stream->is_webtransport
-        && (stream->flags & WTF_HTTP3_STREAM_FLAG_BIDI_HTTP3) == 0;
-    if (read_bidi_prefix || (stream->is_webtransport && !stream->webtransport_session)) {
+    bool read_bidi_prefix = !unidirectional && peer_initiated
+        && stream->mode == WTF_HTTP3_STREAM_MODE_UNDECIDED;
+    if (read_bidi_prefix
+        || (stream->mode == WTF_HTTP3_STREAM_MODE_WEBTRANSPORT_PENDING
+            && !stream->webtransport_session)) {
         wtf_frame_result_t result = wtf_http3_read_webtransport_prefix(stream, data, length, &offset);
         if (result == WTF_FRAME_RESULT_NEED_MORE_DATA) {
             return wtf_http3_stream_buffer_replace(stream, data + offset, length - offset);
@@ -2488,7 +2815,7 @@ static bool wtf_http3_process_stream_receive(wtf_http3_stream* stream, const QUI
         }
     }
 
-    if (stream->is_webtransport) {
+    if (wtf_http3_stream_is_webtransport(stream->mode)) {
         wtf_http3_deliver_webtransport_data(stream, data + offset, length - offset, fin);
         return true;
     }
@@ -2503,7 +2830,7 @@ static bool wtf_http3_process_stream_receive(wtf_http3_stream* stream, const QUI
     wtf_frame_result_t frame_result = wtf_http3_process_frames(
         stream, data, length, offset, &pending_connect_request, &has_connect_headers);
 
-    if (frame_result != WTF_FRAME_RESULT_SUCCESS || stream->connection->http3_failed) {
+    if (frame_result != WTF_FRAME_RESULT_SUCCESS || wtf_http3_conn_failed(stream->connection)) {
         // Clean up pending request on error
         wtf_connect_request_cleanup(&pending_connect_request);
         return false;
@@ -2532,12 +2859,20 @@ static QUIC_STATUS wtf_handle_stream_start_complete(wtf_http3_stream* stream,
                       Event->START_COMPLETE.Status);
         if (critical) {
             wtf_http3_shutdown_connection(conn, WTF_H3_INTERNAL_ERROR);
+        } else if (wtf_http3_stream_is_client_connect(stream->mode)) {
+            wtf_http3_client_fail_session(
+                stream, wtf_quic_status_to_result(Event->START_COMPLETE.Status),
+                "CONNECT stream start failed", NULL);
         }
         return QUIC_STATUS_SUCCESS;
     }
 
     stream->id = Event->START_COMPLETE.ID;
-    stream->state = WTF_INTERNAL_STREAM_STATE_OPEN;
+    mtx_lock(&stream->mutex);
+    if (stream->state == WTF_INTERNAL_STREAM_STATE_IDLE) {
+        stream->state = WTF_INTERNAL_STREAM_STATE_OPEN;
+    }
+    mtx_unlock(&stream->mutex);
 
     // Add to connection stream map
     mtx_lock(&conn->streams_mutex);
@@ -2553,24 +2888,18 @@ static QUIC_STATUS wtf_handle_stream_start_complete(wtf_http3_stream* stream,
     WTF_LOG_INFO(conn->context, "stream", "Stream ID ready: %llu, type: %llu",
                  (unsigned long long)stream->id, (unsigned long long)stream->type);
 
-    if ((stream->flags & WTF_HTTP3_STREAM_FLAG_CLIENT_CONNECT) != 0
-        && (stream->flags & WTF_HTTP3_STREAM_FLAG_CLIENT_CONNECT_SENT) == 0) {
+    if (stream->mode == WTF_HTTP3_STREAM_MODE_CLIENT_CONNECT) {
         wtf_result_t result = wtf_http3_client_send_connect_request(stream);
         if (result != WTF_SUCCESS) {
             WTF_LOG_ERROR(conn->context, "connect", "Failed to send client CONNECT: %s",
                           wtf_result_to_string(result));
             wtf_http3_client_fail_session(stream, result, "Failed to send CONNECT", NULL);
-            if (stream->quic_stream) {
-                conn->context->quic_api->StreamShutdown(
-                    stream->quic_stream,
-                    QUIC_STREAM_SHUTDOWN_FLAG_ABORT_SEND | QUIC_STREAM_SHUTDOWN_FLAG_ABORT_RECEIVE,
-                    WTF_H3_INTERNAL_ERROR);
-            }
+            wtf_http3_abort_stream(stream, WTF_H3_INTERNAL_ERROR);
         }
         return QUIC_STATUS_SUCCESS;
     }
 
-    if (!critical || conn->http3_failed) {
+    if (!critical || wtf_http3_conn_failed(conn)) {
         return QUIC_STATUS_SUCCESS;
     }
 
@@ -2591,7 +2920,8 @@ static QUIC_STATUS wtf_handle_stream_start_complete(wtf_http3_stream* stream,
         return QUIC_STATUS_SUCCESS;
     }
 
-    if (stream->type == WTF_STREAM_TYPE_CONTROL && !conn->local_settings.settings_sent) {
+    if (stream->type == WTF_STREAM_TYPE_CONTROL
+        && conn->local_settings.state != WTF_SETTINGS_EXCHANGED) {
         if (!wtf_settings_send(conn)) {
             wtf_http3_shutdown_connection(conn, WTF_H3_INTERNAL_ERROR);
         }
@@ -2616,11 +2946,60 @@ static void wtf_http3_close_critical_stream(wtf_http3_stream* stream, bool fin)
     wtf_http3_shutdown_connection(stream->connection, error);
 }
 
+static bool wtf_http3_terminate_connect_session(wtf_http3_stream* stream, bool rejected)
+{
+    mtx_lock(&stream->mutex);
+    wtf_session* session = stream->webtransport_session;
+    if (session) {
+        wtf_session_add_ref(session);
+    }
+    mtx_unlock(&stream->mutex);
+
+    if (!session) {
+        return false;
+    }
+
+    mtx_lock(&session->streams_mutex);
+    bool is_connect = session->connect_stream == stream;
+    bool is_handshaking = session->state == WTF_SESSION_HANDSHAKING;
+    mtx_unlock(&session->streams_mutex);
+
+    if (is_connect) {
+        if (rejected && wtf_http3_stream_is_client_connect(stream->mode) && is_handshaking) {
+            wtf_http3_client_fail_session(stream, WTF_ERROR_REJECTED, "CONNECT stream rejected",
+                                          NULL);
+        } else {
+            wtf_session_shutdown(session, 0, "CONNECT stream closed");
+        }
+    }
+
+    wtf_session_release(session);
+    return is_connect;
+}
+
+static void wtf_http3_send_connect_fin(wtf_http3_stream* stream)
+{
+    HQUIC handle = NULL;
+    const QUIC_API_TABLE* api = NULL;
+    if (!wtf_http3_stream_pin_handle(stream, &handle, &api)) {
+        return;
+    }
+
+    if (QUIC_SUCCEEDED(api->StreamSend(handle, NULL, 0, QUIC_SEND_FLAG_FIN, NULL))) {
+        mtx_lock(&stream->mutex);
+        if (stream->state == WTF_INTERNAL_STREAM_STATE_HALF_CLOSED_REMOTE) {
+            stream->state = WTF_INTERNAL_STREAM_STATE_CLOSED;
+        }
+        mtx_unlock(&stream->mutex);
+    }
+    wtf_http3_stream_unpin_handle(stream);
+}
+
 static QUIC_STATUS wtf_handle_stream_receive(wtf_http3_stream* stream, HQUIC Stream,
                                              QUIC_STREAM_EVENT* Event)
 {
     wtf_connection* conn = stream->connection;
-    if (conn->http3_failed || stream->state == WTF_INTERNAL_STREAM_STATE_RESET) {
+    if (wtf_http3_conn_failed(conn) || stream->state == WTF_INTERNAL_STREAM_STATE_RESET) {
         return QUIC_STATUS_SUCCESS;
     }
 
@@ -2661,7 +3040,7 @@ static QUIC_STATUS wtf_handle_stream_receive(wtf_http3_stream* stream, HQUIC Str
         bool buffer_has_fin = is_fin && i + 1 == Event->RECEIVE.BufferCount;
         bool processed = wtf_http3_process_stream_receive(
             stream, &Event->RECEIVE.Buffers[i], buffer_has_fin);
-        if (conn->http3_failed || stream->state == WTF_INTERNAL_STREAM_STATE_RESET) {
+        if (wtf_http3_conn_failed(conn) || stream->state == WTF_INTERNAL_STREAM_STATE_RESET) {
             break;
         }
         if (!processed) {
@@ -2689,20 +3068,35 @@ static QUIC_STATUS wtf_handle_stream_receive(wtf_http3_stream* stream, HQUIC Str
         }
     }
 
-    if (stream->callback_transferred) {
+    if (stream->mode == WTF_HTTP3_STREAM_MODE_WEBTRANSPORT_TRANSFERRED) {
         wtf_http3_stream_retire_transferred(stream);
         return QUIC_STATUS_SUCCESS;
     }
 
-    if (is_fin && !conn->http3_failed && stream->state != WTF_INTERNAL_STREAM_STATE_RESET) {
+    if (is_fin && !wtf_http3_conn_failed(conn)) {
         if (wtf_http3_is_critical_stream_type(stream->type)) {
             wtf_http3_close_critical_stream(stream, true);
             return QUIC_STATUS_SUCCESS;
         }
-        if (stream->state == WTF_INTERNAL_STREAM_STATE_HALF_CLOSED_LOCAL) {
-            stream->state = WTF_INTERNAL_STREAM_STATE_CLOSED;
-        } else {
-            stream->state = WTF_INTERNAL_STREAM_STATE_HALF_CLOSED_REMOTE;
+
+        mtx_lock(&stream->mutex);
+        wtf_internal_stream_state_t new_state = stream->state;
+        if (stream->state != WTF_INTERNAL_STREAM_STATE_RESET
+            && stream->state != WTF_INTERNAL_STREAM_STATE_DESTROYED) {
+            if (stream->state == WTF_INTERNAL_STREAM_STATE_HALF_CLOSED_LOCAL) {
+                stream->state = WTF_INTERNAL_STREAM_STATE_CLOSED;
+            } else {
+                stream->state = WTF_INTERNAL_STREAM_STATE_HALF_CLOSED_REMOTE;
+            }
+            new_state = stream->state;
+        }
+        mtx_unlock(&stream->mutex);
+
+        if (new_state != WTF_INTERNAL_STREAM_STATE_RESET
+            && new_state != WTF_INTERNAL_STREAM_STATE_DESTROYED
+            && wtf_http3_terminate_connect_session(stream, false)
+            && new_state == WTF_INTERNAL_STREAM_STATE_HALF_CLOSED_REMOTE) {
+            wtf_http3_send_connect_fin(stream);
         }
     }
     return QUIC_STATUS_SUCCESS;
@@ -2718,21 +3112,37 @@ static QUIC_STATUS wtf_handle_stream_shutdown_events(wtf_http3_stream* stream,
         wtf_http3_close_critical_stream(stream, Event->Type == QUIC_STREAM_EVENT_PEER_SEND_SHUTDOWN);
     }
 
-    if (Event->Type == QUIC_STREAM_EVENT_PEER_SEND_SHUTDOWN) {
-        stream->state = stream->state == WTF_INTERNAL_STREAM_STATE_HALF_CLOSED_LOCAL
-            ? WTF_INTERNAL_STREAM_STATE_CLOSED : WTF_INTERNAL_STREAM_STATE_HALF_CLOSED_REMOTE;
-    } else if (Event->Type == QUIC_STREAM_EVENT_PEER_SEND_ABORTED) {
-        stream->state = WTF_INTERNAL_STREAM_STATE_RESET;
+    mtx_lock(&stream->mutex);
+    wtf_internal_stream_state_t new_state = stream->state;
+    if (stream->state != WTF_INTERNAL_STREAM_STATE_DESTROYED) {
+        if (Event->Type == QUIC_STREAM_EVENT_PEER_SEND_SHUTDOWN) {
+            if (stream->state != WTF_INTERNAL_STREAM_STATE_RESET) {
+                stream->state = stream->state == WTF_INTERNAL_STREAM_STATE_HALF_CLOSED_LOCAL
+                    ? WTF_INTERNAL_STREAM_STATE_CLOSED
+                    : WTF_INTERNAL_STREAM_STATE_HALF_CLOSED_REMOTE;
+            }
+        } else if (Event->Type == QUIC_STREAM_EVENT_PEER_SEND_ABORTED
+                   || Event->Type == QUIC_STREAM_EVENT_PEER_RECEIVE_ABORTED) {
+            stream->state = WTF_INTERNAL_STREAM_STATE_RESET;
+        } else if (complete && stream->state != WTF_INTERNAL_STREAM_STATE_RESET) {
+            stream->state = WTF_INTERNAL_STREAM_STATE_CLOSED;
+        }
+        new_state = stream->state;
     }
+    mtx_unlock(&stream->mutex);
 
-    if (stream->webtransport_session && stream->webtransport_session->connect_stream == stream) {
-        if (Event->Type == QUIC_STREAM_EVENT_PEER_SEND_ABORTED
-            && Event->PEER_SEND_ABORTED.ErrorCode == WTF_H3_REQUEST_REJECTED
-            && (stream->flags & WTF_HTTP3_STREAM_FLAG_CLIENT_CONNECT) != 0
-            && stream->webtransport_session->state == WTF_SESSION_HANDSHAKING) {
-            wtf_http3_client_fail_session(stream, WTF_ERROR_REJECTED, "CONNECT stream rejected", NULL);
-        } else {
-            wtf_session_shutdown(stream->webtransport_session, 0, "CONNECT stream closed");
+    bool rejected = (Event->Type == QUIC_STREAM_EVENT_PEER_SEND_ABORTED
+                     && Event->PEER_SEND_ABORTED.ErrorCode == WTF_H3_REQUEST_REJECTED)
+        || (Event->Type == QUIC_STREAM_EVENT_PEER_RECEIVE_ABORTED
+            && Event->PEER_RECEIVE_ABORTED.ErrorCode == WTF_H3_REQUEST_REJECTED);
+
+    if (wtf_http3_terminate_connect_session(stream, rejected) && !complete) {
+        if (Event->Type == QUIC_STREAM_EVENT_PEER_SEND_SHUTDOWN
+            && new_state == WTF_INTERNAL_STREAM_STATE_HALF_CLOSED_REMOTE) {
+            wtf_http3_send_connect_fin(stream);
+        } else if (Event->Type == QUIC_STREAM_EVENT_PEER_SEND_ABORTED
+                   || Event->Type == QUIC_STREAM_EVENT_PEER_RECEIVE_ABORTED) {
+            wtf_http3_abort_stream(stream, WTF_H3_NO_ERROR);
         }
     }
 
@@ -2743,7 +3153,7 @@ static QUIC_STATUS wtf_handle_stream_shutdown_events(wtf_http3_stream* stream,
     /* A placeholder can finish without a RECEIVE or a readable stream ID. */
     bool release_map_ref = false;
     mtx_lock(&conn->streams_mutex);
-    if (!conn->destroyed && stream->id != UINT64_MAX) {
+    if (wtf_http3_conn_is_live(conn) && stream->id != UINT64_MAX) {
         http3_stream_map_itr itr = http3_stream_map_get(&conn->streams, stream->id);
         if (!http3_stream_map_is_end(itr) && itr.data->val == stream) {
             http3_stream_map_erase(&conn->streams, stream->id);
@@ -2793,14 +3203,9 @@ QUIC_STATUS QUIC_API wtf_http3_stream_callback(HQUIC Stream, void* Context,
 
         case QUIC_STREAM_EVENT_PEER_SEND_SHUTDOWN:
         case QUIC_STREAM_EVENT_PEER_SEND_ABORTED:
+        case QUIC_STREAM_EVENT_PEER_RECEIVE_ABORTED:
         case QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE:
             return wtf_handle_stream_shutdown_events(stream, Event);
-
-        case QUIC_STREAM_EVENT_PEER_RECEIVE_ABORTED:
-            if (wtf_http3_is_critical_stream_type(stream->type)) {
-                wtf_http3_close_critical_stream(stream, false);
-            }
-            return QUIC_STATUS_SUCCESS;
 
         case QUIC_STREAM_EVENT_SEND_SHUTDOWN_COMPLETE:
             WTF_LOG_DEBUG(stream->connection->context, "stream",

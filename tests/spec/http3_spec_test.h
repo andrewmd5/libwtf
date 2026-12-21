@@ -30,6 +30,7 @@ protected:
         Bytes sent;
         wtf_http3_stream* http3 = nullptr;
         std::vector<uint64_t> resets;
+        unsigned fin_count = 0;
     };
 
     QUIC_API_TABLE api = {};
@@ -56,8 +57,8 @@ protected:
         server.context = &context;
         connection = wtf_connection_create(&server, reinterpret_cast<HQUIC>(this));
         ASSERT_NE(nullptr, connection);
-        connection->local_settings.settings_sent = true;
-        connection->reliable_reset_negotiated = true;
+        connection->local_settings.state = WTF_SETTINGS_EXCHANGED;
+        connection->reliable_reset = WTF_RELIABLE_RESET_NEGOTIATED;
     }
 
     void TearDown() override
@@ -144,7 +145,7 @@ protected:
         wtf_connect_response response = {};
         EXPECT_EQ(WTF_SUCCESS, wtf_qpack_parse_response_headers(&context, stream.http3,
                       bytes.data() + offset, static_cast<size_t>(length), &response));
-        EXPECT_TRUE(response.valid);
+        EXPECT_EQ(WTF_HEADERS_VALID, response.validity);
         EXPECT_EQ(status, response.status_code);
         if (draft) EXPECT_STREQ(draft, response.draft_header);
         wtf_connect_response_cleanup(&response);
@@ -184,11 +185,15 @@ private:
     }
 
     static QUIC_STATUS QUIC_API Send(HQUIC handle, const QUIC_BUFFER* buffers, uint32_t count,
-                                     QUIC_SEND_FLAGS, void* send_context)
+                                     QUIC_SEND_FLAGS flags, void* send_context)
     {
-        auto& sent = reinterpret_cast<Stream*>(handle)->sent;
+        auto* stream = reinterpret_cast<Stream*>(handle);
+        auto& sent = stream->sent;
         for (uint32_t i = 0; i < count; i++) {
             sent.insert(sent.end(), buffers[i].Buffer, buffers[i].Buffer + buffers[i].Length);
+        }
+        if (flags & QUIC_SEND_FLAG_FIN) {
+            stream->fin_count++;
         }
         wtf_internal_send_context_destroy(static_cast<wtf_internal_send_context*>(send_context));
         return QUIC_STATUS_SUCCESS;

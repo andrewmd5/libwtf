@@ -69,6 +69,17 @@ static bool has_header(const wtf_http_header_t* headers, size_t count,
     return false;
 }
 
+static void e2e_stream_callback(const wtf_stream_event_t* event)
+{
+    if (!event || !event->stream) {
+        return;
+    }
+
+    if (event->type == WTF_STREAM_EVENT_PEER_CLOSED) {
+        wtf_stream_close(event->stream);
+    }
+}
+
 static void e2e_session_callback(const wtf_session_event_t* event)
 {
     if (!event || !event->user_context) {
@@ -107,6 +118,12 @@ static void e2e_session_callback(const wtf_session_event_t* event)
                 atomic_fetch_add(&state->client_disconnected, 1);
             } else {
                 atomic_fetch_add(&state->server_disconnected, 1);
+            }
+            break;
+
+        case WTF_SESSION_EVENT_STREAM_OPENED:
+            if (callback_context->endpoint == E2E_ENDPOINT_SERVER && event->stream_opened.stream) {
+                wtf_stream_set_callback(event->stream_opened.stream, e2e_stream_callback);
             }
             break;
 
@@ -440,6 +457,26 @@ static int run_pooled_client(wtf_context_t* context, e2e_state_t* state, const c
     if (!failure && atomic_load(&state->server_max_datagram_size) == 0) {
         fprintf(stderr, "e2e: pooled server max datagram size was unavailable\n");
         failure = 1;
+    }
+    if (!failure) {
+        for (int i = 0; i < 8; i++) {
+            wtf_stream_t* stream = NULL;
+            wtf_stream_type_t type = (i % 2 == 0) ? WTF_STREAM_BIDIRECTIONAL
+                                                  : WTF_STREAM_UNIDIRECTIONAL;
+            wtf_result_t open_res = wtf_session_create_stream(
+                first_session, type, NULL, NULL, &stream);
+            if (open_res != WTF_SUCCESS || !stream) {
+                fprintf(stderr, "e2e: stream create %d failed: %s\n", i,
+                        wtf_result_to_string(open_res));
+                failure = 1;
+                break;
+            }
+            (void)wtf_stream_send_copy(stream, "hello", 5, true);
+            (void)wtf_stream_close(stream);
+            (void)wtf_stream_get_state(stream);
+            wtf_stream_unref(stream);
+        }
+        (void)wtf_session_close(second_session, 0, "pooled session closed");
     }
     wtf_session_unref(first_session);
     wtf_session_unref(second_session);

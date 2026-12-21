@@ -181,7 +181,7 @@ static void wtf_cleanup_client_config(wtf_client* client)
     client->path = NULL;
 
     memset(&client->config, 0, sizeof(client->config));
-    client->pinned_server_certificate_present = false;
+    client->pinned_server_certificate_state = WTF_CERT_PIN_NONE;
     memset(client->pinned_server_certificate_sha256, 0,
            sizeof(client->pinned_server_certificate_sha256));
 }
@@ -317,19 +317,19 @@ static wtf_result_t wtf_client_load_pinned_server_certificate(wtf_client* client
         return WTF_ERROR_INVALID_PARAMETER;
     }
 
-    client->pinned_server_certificate_present = true;
+    client->pinned_server_certificate_state = WTF_CERT_PIN_CONFIGURED;
     return WTF_SUCCESS;
 }
 
 bool wtf_client_has_pinned_server_certificate(const wtf_client* client)
 {
-    return client && client->pinned_server_certificate_present;
+    return client && client->pinned_server_certificate_state == WTF_CERT_PIN_CONFIGURED;
 }
 
 bool wtf_client_validate_pinned_server_certificate(wtf_client* client,
                                                    const QUIC_BUFFER* certificate)
 {
-    if (!client || !client->pinned_server_certificate_present) {
+    if (!client || client->pinned_server_certificate_state != WTF_CERT_PIN_CONFIGURED) {
         return true;
     }
 
@@ -357,23 +357,27 @@ void wtf_client_mark_transport_ready(wtf_client* client)
     if (client->state == WTF_CLIENT_CONNECTING || client->state == WTF_CLIENT_DISCONNECTED) {
         client->state = WTF_CLIENT_CONNECTED;
     }
-    client->flags |= WTF_CLIENT_FLAG_TRANSPORT_READY;
+    client->transport_state = WTF_CLIENT_TRANSPORT_READY;
     cnd_broadcast(&client->connected);
     mtx_unlock(&client->mutex);
 }
 
-void wtf_client_note_session_closed(wtf_client* client, const wtf_session* session)
+void wtf_client_note_session_closed(wtf_client* client, wtf_session* session)
 {
-    if (!client) {
+    if (!client || !session) {
         return;
     }
 
     mtx_lock(&client->mutex);
-    if (client->opened_session_count > 0) {
-        client->opened_session_count--;
-    }
-    if (session->client_connect_started) {
-        client->started_session_count--;
+    if (session->membership != WTF_SESSION_MEMBERSHIP_RETIRED) {
+        if (client->opened_session_count > 0) {
+            client->opened_session_count--;
+        }
+        if (session->membership == WTF_SESSION_MEMBERSHIP_CLIENT_STARTED
+            && client->started_session_count > 0) {
+            client->started_session_count--;
+        }
+        session->membership = WTF_SESSION_MEMBERSHIP_RETIRED;
     }
     mtx_unlock(&client->mutex);
 }
@@ -395,18 +399,15 @@ void wtf_client_fail_pending_sessions(wtf_client* client, wtf_result_t result, c
     while (head) {
         wtf_http3_stream* next = head->next_client_pending_connect;
         head->next_client_pending_connect = NULL;
+        mtx_lock(&head->mutex);
         wtf_session* session = head->webtransport_session;
-        if (session && session->state != WTF_SESSION_CLOSED) {
-            session->state = WTF_SESSION_CLOSED;
-            wtf_session_retire(session);
-            if (session->callback) {
-                wtf_session_event_t event = {
-                    .type = WTF_SESSION_EVENT_DISCONNECTED,
-                    .session = (wtf_session_t*)session,
-                    .user_context = session->user_context,
-                    .disconnected = {.error_code = (uint32_t)result, .reason = reason}};
-                session->callback(&event);
-            }
+        if (session) {
+            wtf_session_add_ref(session);
+        }
+        mtx_unlock(&head->mutex);
+        if (session) {
+            wtf_session_shutdown(session, (uint32_t)result, reason);
+            wtf_session_release(session);
         }
         wtf_http3_stream_destroy(head);
         head = next;
@@ -444,7 +445,7 @@ static wtf_result_t wtf_client_start_connection(wtf_client* cli)
         return wtf_quic_status_to_result(status);
     }
 
-    cli->flags |= WTF_CLIENT_FLAG_TRANSPORT_STARTED;
+    cli->transport_state = WTF_CLIENT_TRANSPORT_STARTED;
     return WTF_SUCCESS;
 }
 
@@ -587,10 +588,11 @@ wtf_result_t wtf_client_create(wtf_context_t* context, const wtf_client_config_t
 
     cli->cred_config->Type = QUIC_CREDENTIAL_TYPE_NONE;
     cli->cred_config->Flags = QUIC_CREDENTIAL_FLAG_CLIENT;
-    if (config->skip_certificate_validation || cli->pinned_server_certificate_present) {
+    if (config->skip_certificate_validation
+        || cli->pinned_server_certificate_state == WTF_CERT_PIN_CONFIGURED) {
         cli->cred_config->Flags |= QUIC_CREDENTIAL_FLAG_NO_CERTIFICATE_VALIDATION;
     }
-    if (cli->pinned_server_certificate_present) {
+    if (cli->pinned_server_certificate_state == WTF_CERT_PIN_CONFIGURED) {
         cli->cred_config->Flags |= QUIC_CREDENTIAL_FLAG_INDICATE_CERTIFICATE_RECEIVED
             | QUIC_CREDENTIAL_FLAG_USE_PORTABLE_CERTIFICATES;
     }
@@ -620,7 +622,7 @@ wtf_result_t wtf_client_create(wtf_context_t* context, const wtf_client_config_t
         goto cleanup_configuration;
     }
 #ifdef WTF_QUIC_BACKEND_NETWORK
-    if (cli->pinned_server_certificate_present) {
+    if (cli->pinned_server_certificate_state == WTF_CERT_PIN_CONFIGURED) {
         wtf_network_configuration_set_certificate_pin(
             cli->configuration, cli->pinned_server_certificate_sha256);
     }
@@ -678,7 +680,7 @@ wtf_result_t wtf_client_open(wtf_client_t* client, wtf_session_t** session)
     bool start_connection = cli->connection == NULL;
     if (start_connection) {
         cli->state = WTF_CLIENT_CONNECTING;
-        cli->flags = WTF_CLIENT_FLAG_NONE;
+        cli->transport_state = WTF_CLIENT_TRANSPORT_IDLE;
     }
     mtx_unlock(&cli->mutex);
 
@@ -713,15 +715,27 @@ wtf_result_t wtf_client_disconnect(wtf_client_t* client, uint32_t error_code, co
         return WTF_ERROR_INVALID_STATE;
     }
     cli->state = WTF_CLIENT_CLOSING;
-    HQUIC connection = cli->quic_connection;
+    wtf_connection* conn = cli->connection;
+    if (conn) {
+        wtf_connection_add_ref(conn);
+    }
     mtx_unlock(&cli->mutex);
 
     const char* shutdown_reason = reason ? reason : "Connection shutdown";
     wtf_client_fail_pending_sessions(cli, WTF_ERROR_CONNECTION_ABORTED, shutdown_reason);
 
-    if (connection && cli->context && cli->context->quic_api) {
-        cli->context->quic_api->ConnectionShutdown(connection, QUIC_CONNECTION_SHUTDOWN_FLAG_NONE,
-                                                   wtf_map_webtransport_error_to_h3(error_code));
+    if (conn) {
+        HQUIC connection = NULL;
+        const QUIC_API_TABLE* api = NULL;
+        bool pinned = false;
+        if (wtf_connection_pin_transport(conn, &connection, &api, &pinned)) {
+            if (connection) {
+                api->ConnectionShutdown(connection, QUIC_CONNECTION_SHUTDOWN_FLAG_NONE,
+                                        wtf_map_webtransport_error_to_h3(error_code));
+            }
+            wtf_connection_unpin_transport(conn, api->ConnectionClose, pinned);
+        }
+        wtf_connection_release(conn);
     }
 
     return WTF_SUCCESS;

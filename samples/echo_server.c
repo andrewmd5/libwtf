@@ -66,6 +66,11 @@ typedef struct session_context {
     uint64_t bytes_received;
 } session_context_t;
 
+typedef enum {
+    STREAM_ORIGIN_PEER = 0,
+    STREAM_ORIGIN_SERVER
+} stream_origin_t;
+
 typedef struct stream_context {
     session_context_t* session_context;
     atomic_size_t queued_bytes;
@@ -73,8 +78,7 @@ typedef struct stream_context {
     uint32_t stream_id;
     wtf_session_t* session;
     time_t created_time;
-    bool is_server_initiated;
-    bool needs_welcome;
+    stream_origin_t origin;
     char stream_type[32];
 } stream_context_t;
 
@@ -297,8 +301,7 @@ wtf_result_t handle_request_stream(wtf_session_t* session, const char* stream_ty
     stream_ctx->stream_id = (uint32_t)(g_stats.streams_created + 1);
     stream_ctx->session = session;
     stream_ctx->created_time = time(NULL);
-    stream_ctx->is_server_initiated = true;
-    stream_ctx->needs_welcome = true;
+    stream_ctx->origin = STREAM_ORIGIN_SERVER;
     strncpy(stream_ctx->stream_type, stream_type, sizeof(stream_ctx->stream_type) - 1);
 
     wtf_stream_t* stream = NULL;
@@ -555,9 +558,6 @@ void stream_callback(const wtf_stream_event_t* event)
             if (stream_ctx) {
                 wtf_stream_set_context(event->stream, NULL);
                 echo_session_context_release(stream_ctx->session_context);
-                if (stream_ctx->is_server_initiated) {
-                    wtf_stream_unref(event->stream);
-                }
                 free(stream_ctx);
             }
             break;
@@ -618,8 +618,7 @@ void session_callback(const wtf_session_event_t* event)
                     stream_ctx->stream_id = (uint32_t)g_stats.streams_created;
                     stream_ctx->session = event->session;
                     stream_ctx->created_time = time(NULL);
-                    stream_ctx->is_server_initiated = false;
-                    stream_ctx->needs_welcome = false;
+                    stream_ctx->origin = STREAM_ORIGIN_PEER;
                     stream_ctx->stream_type[0] = '\0';
 
                     wtf_stream_set_context(event->stream_opened.stream, stream_ctx);
@@ -633,7 +632,7 @@ void session_callback(const wtf_session_event_t* event)
 
             printf("[SESSION] Stream %u configured (server-initiated: %s)\n",
                    stream_ctx ? stream_ctx->stream_id : 0,
-                   stream_ctx && stream_ctx->is_server_initiated ? "yes" : "no");
+                   stream_ctx && stream_ctx->origin == STREAM_ORIGIN_SERVER ? "yes" : "no");
             break;
         }
 

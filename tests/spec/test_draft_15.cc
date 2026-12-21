@@ -1,5 +1,7 @@
 #include "http3_spec_test.h"
 
+#include <thread>
+
 namespace {
 
 // draft-ietf-webtrans-http3-15, §§3.1–3.2, 5.1, 5.5, 5.6.2, 7.1, 9.2.
@@ -23,7 +25,7 @@ TEST_F(Draft15ClientSpec, OneConnectStartsWithoutFlowControl)
     ASSERT_NE(nullptr, surplus);
 
     ReceiveSettings({{0x2c7cf000, 1}, {0x08, 1}, {0x33, 1}});
-    ASSERT_TRUE(connection->peer_settings.settings_received);
+    ASSERT_EQ(WTF_SETTINGS_EXCHANGED, connection->peer_settings.state);
     EXPECT_EQ(2u, streams.size());
     EXPECT_EQ(WTF_SESSION_HANDSHAKING, first->state);
     EXPECT_EQ(WTF_SESSION_CLOSED, surplus->state);
@@ -31,12 +33,117 @@ TEST_F(Draft15ClientSpec, OneConnectStartsWithoutFlowControl)
     EXPECT_EQ(nullptr, OpenSession(WTF_ERROR_REJECTED));
 }
 
+TEST_F(Draft15ClientSpec, QueuedOpenDoesNotReadSettingsDuringDecode)
+{
+    // The worker publishes SETTINGS to queued sessions only during establishment.
+    std::thread worker([&] {
+        connection->peer_settings.wt_initial_max_streams_bidi = 4;
+        connection->peer_settings.wt_initial_max_streams_uni = 3;
+        connection->peer_settings.wt_initial_max_data = 256;
+    });
+    auto* session = OpenSession();
+    worker.join();
+    ASSERT_NE(nullptr, session);
+    EXPECT_EQ(0u, session->remote_max_streams_bidi);
+    EXPECT_EQ(0u, session->remote_max_streams_uni);
+    EXPECT_EQ(0u, session->remote_max_data);
+}
+
+TEST_F(Draft15Spec, ConnectFinRetiresBeforeAnotherShutdownEvent)
+{
+    ReceiveSettings({{0x2c7cf000, 1}, {0x33, 1}});
+    auto& request = OpenStream(0);
+    Receive(request, Connect("webtransport-h3"));
+    auto* session = request.http3->webtransport_session;
+    ASSERT_NE(nullptr, session);
+    session->callback = [](const wtf_session_event_t* event) {
+        EXPECT_EQ(WTF_SESSION_EVENT_DISCONNECTED, event->type);
+    };
+    Receive(request, Frame(0x00, {}), true);
+    ASSERT_EQ(WTF_SESSION_CLOSED, session->state);
+    EXPECT_EQ(1u, request.fin_count);
+    EXPECT_EQ(0u, session_map_size(&connection->sessions));
+    ReceiveDatagram({0, 42});
+    auto& late = OpenStream(4);
+    Receive(late, {0x40, 0x41, 0, 42});
+    EXPECT_EQ(std::vector<uint64_t>({WTF_WEBTRANSPORT_BUFFERED_STREAM_REJECTED}), late.resets);
+    auto& replacement = OpenStream(8);
+    Receive(replacement, Connect("webtransport-h3"));
+    ExpectResponse(replacement, 200);
+}
+
+TEST_F(Draft15Spec, StopSendingOnConnectTerminatesSession)
+{
+    ReceiveSettings({{0x2c7cf000, 1}, {0x33, 1}});
+    auto& request = OpenStream(0);
+    Receive(request, Connect("webtransport-h3"));
+    ASSERT_NE(nullptr, request.http3->webtransport_session);
+    QUIC_STREAM_EVENT event = {};
+    event.Type = QUIC_STREAM_EVENT_PEER_RECEIVE_ABORTED;
+    wtf_http3_stream_callback(request.http3->quic_stream, request.http3, &event);
+    EXPECT_EQ(WTF_SESSION_CLOSED, request.http3->webtransport_session->state);
+    EXPECT_EQ(0u, session_map_size(&connection->sessions));
+    EXPECT_EQ(std::vector<uint64_t>({WTF_H3_NO_ERROR}), request.resets);
+}
+
+TEST_F(Draft15Spec, DeferredAcceptanceCannotReviveFinishedConnect)
+{
+    ReceiveSettings({{0x2c7cf000, 1}, {0x33, 1}});
+    wtf_connection_request_handle_t* handle = nullptr;
+    connection->user_context = &handle;
+    connection->connection_validator = [](const wtf_connection_request_t* request,
+                                           wtf_connection_response_t*, void* context) {
+        *static_cast<wtf_connection_request_handle_t**>(context) = request->handle;
+        return WTF_CONNECTION_DEFER;
+    };
+    auto& request = OpenStream(0);
+    Receive(request, Connect("webtransport-h3"), true);
+    ASSERT_NE(nullptr, handle);
+    EXPECT_EQ(WTF_ERROR_INVALID_STATE,
+              wtf_connection_request_complete(handle, WTF_CONNECTION_ACCEPT));
+    EXPECT_TRUE(request.sent.empty());
+    EXPECT_EQ(0u, session_map_size(&connection->sessions));
+}
+
+TEST_F(Draft15Spec, DeferredAcceptanceCannotReviveAbortedConnect)
+{
+    ReceiveSettings({{0x2c7cf000, 1}, {0x33, 1}});
+    wtf_connection_request_handle_t* handle = nullptr;
+    connection->user_context = &handle;
+    connection->connection_validator = [](const wtf_connection_request_t* request,
+                                           wtf_connection_response_t*, void* context) {
+        *static_cast<wtf_connection_request_handle_t**>(context) = request->handle;
+        return WTF_CONNECTION_DEFER;
+    };
+    auto& request = OpenStream(0);
+    Receive(request, Connect("webtransport-h3"));
+    ASSERT_NE(nullptr, handle);
+    QUIC_STREAM_EVENT event = {};
+    event.Type = QUIC_STREAM_EVENT_PEER_RECEIVE_ABORTED;
+    wtf_http3_stream_callback(request.http3->quic_stream, request.http3, &event);
+    EXPECT_EQ(WTF_ERROR_INVALID_STATE,
+              wtf_connection_request_complete(handle, WTF_CONNECTION_ACCEPT));
+    EXPECT_TRUE(request.sent.empty());
+    EXPECT_EQ(0u, session_map_size(&connection->sessions));
+}
+
+TEST_F(Draft15Spec, QueuedConnectFinishedBeforeSettingsIsNotRevived)
+{
+    auto& request = OpenStream(0);
+    Receive(request, Connect("webtransport-h3"), true);
+    ASSERT_NE(nullptr, request.http3->pending_connect_header_block);
+    ReceiveSettings({{0x2c7cf000, 1}, {0x33, 1}});
+    EXPECT_EQ(nullptr, request.http3->webtransport_session);
+    EXPECT_TRUE(request.sent.empty());
+    EXPECT_EQ(0u, session_map_size(&connection->sessions));
+}
+
 TEST_F(Draft15Spec, NonzeroSettingAndModernConnectEstablishSession)
 {
     ReceiveSettings({{0x2c7cf000, 2}, {0x33, 1}, {0x2b61, 63}, {0x2b64, 1}, {0x2b65, 3}});
-    ASSERT_TRUE(connection->peer_settings.settings_received);
+    ASSERT_EQ(WTF_SETTINGS_EXCHANGED, connection->peer_settings.state);
     EXPECT_EQ(WTF_WEBTRANSPORT_DRAFT_15, connection->selected_webtransport_draft);
-    EXPECT_TRUE(connection->webtransport_flow_control_enabled);
+    EXPECT_EQ(WTF_FLOW_CONTROL_ENABLED, connection->flow_control);
 
     auto& request = OpenStream(0);
     Receive(request, Connect("webtransport-h3"));
@@ -57,8 +164,8 @@ TEST_F(Draft15Spec, NonzeroSettingAndModernConnectEstablishSession)
 TEST_F(Draft15Spec, OneNonzeroSettingEnablesFlowControlAndOmittedCreditDefaultsToZero)
 {
     ReceiveSettings({{0x2c7cf000, 1}, {0x33, 1}, {0x2b65, 3}});
-    ASSERT_TRUE(connection->peer_settings.settings_received);
-    ASSERT_TRUE(connection->webtransport_flow_control_enabled);
+    ASSERT_EQ(WTF_SETTINGS_EXCHANGED, connection->peer_settings.state);
+    ASSERT_EQ(WTF_FLOW_CONTROL_ENABLED, connection->flow_control);
 
     auto& request = OpenStream(0);
     Receive(request, Connect("webtransport-h3"));
@@ -72,8 +179,8 @@ TEST_F(Draft15Spec, OneNonzeroSettingEnablesFlowControlAndOmittedCreditDefaultsT
 TEST_F(Draft15Spec, ZeroPeerCreditDisablesFlowControlAndIgnoresCapsules)
 {
     ReceiveSettings({{0x2c7cf000, 1}, {0x33, 1}, {0x2b61, 0}, {0x2b64, 0}, {0x2b65, 0}});
-    ASSERT_TRUE(connection->peer_settings.settings_received);
-    EXPECT_FALSE(connection->webtransport_flow_control_enabled);
+    ASSERT_EQ(WTF_SETTINGS_EXCHANGED, connection->peer_settings.state);
+    EXPECT_EQ(WTF_FLOW_CONTROL_DISABLED, connection->flow_control);
 
     auto& request = OpenStream(0);
     Receive(request, Connect("webtransport-h3"));
@@ -90,14 +197,14 @@ TEST_F(Draft15Spec, PeerCreditAloneDoesNotEnableFlowControl)
     connection->local_settings.wt_initial_max_streams_bidi = 0;
     connection->local_settings.wt_initial_max_data = 0;
     ReceiveSettings({{0x2c7cf000, 1}, {0x33, 1}, {0x2b65, 3}});
-    ASSERT_TRUE(connection->peer_settings.settings_received);
-    EXPECT_FALSE(connection->webtransport_flow_control_enabled);
+    ASSERT_EQ(WTF_SETTINGS_EXCHANGED, connection->peer_settings.state);
+    EXPECT_EQ(WTF_FLOW_CONTROL_DISABLED, connection->flow_control);
 }
 
 TEST_F(Draft15Spec, OneSessionAllowedWithoutFlowControl)
 {
     ReceiveSettings({{0x2c7cf000, 1}, {0x33, 1}});
-    ASSERT_TRUE(connection->peer_settings.settings_received);
+    ASSERT_EQ(WTF_SETTINGS_EXCHANGED, connection->peer_settings.state);
     auto& first = OpenStream(0);
     Receive(first, Connect("webtransport-h3"));
     ExpectResponse(first, 200);
@@ -110,7 +217,7 @@ TEST_F(Draft15Spec, OneSessionAllowedWithoutFlowControl)
 TEST_F(Draft15Spec, RejectsLegacyConnectToken)
 {
     ReceiveSettings({{0x2c7cf000, 1}, {0x33, 1}});
-    ASSERT_TRUE(connection->peer_settings.settings_received);
+    ASSERT_EQ(WTF_SETTINGS_EXCHANGED, connection->peer_settings.state);
     auto& request = OpenStream(0);
     Receive(request, Connect("webtransport"));
     ExpectResponse(request, 400);
@@ -120,7 +227,7 @@ TEST_F(Draft15Spec, RejectsLegacyConnectToken)
 TEST_F(Draft15Spec, ObsoleteSessionSettingDoesNotEnableDraft15)
 {
     ReceiveSettings({{0x14e9cd29, 3}, {0x33, 1}});
-    EXPECT_FALSE(connection->peer_settings.settings_received);
+    EXPECT_EQ(WTF_SETTINGS_PENDING, connection->peer_settings.state);
     EXPECT_EQ(WTF_WEBTRANSPORT_DRAFT_NONE, connection->selected_webtransport_draft);
 }
 

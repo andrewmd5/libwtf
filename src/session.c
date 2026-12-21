@@ -2,6 +2,7 @@
 
 #include "client.h"
 #include "conn.h"
+#include "http3.h"
 #include "log.h"
 #include "stream.h"
 #include "utils.h"
@@ -9,19 +10,76 @@
 
 #define WTF_MAX_FLOW_CONTROL_VALUE (1ULL << 60)
 
-static void wtf_session_abort_streams(wtf_session* session, uint64_t error_code);
+static bool wtf_session_is_live(const wtf_session* session)
+{
+    return session
+        && atomic_load_explicit(&session->lifecycle, memory_order_acquire) == WTF_LIFECYCLE_LIVE;
+}
+
+static bool wtf_connection_is_live(const wtf_connection* conn)
+{
+    return conn
+        && atomic_load_explicit(&conn->lifecycle, memory_order_acquire) == WTF_LIFECYCLE_LIVE;
+}
+
+static void wtf_session_abort_and_retire(wtf_session* session, uint32_t error_code,
+                                         const char* reason, uint64_t stream_abort_code,
+                                         const wtf_connect_response* response);
+
+bool wtf_session_unlink_pending_stream_locked(wtf_session* session, wtf_stream* stream,
+                                              bool release_fc_credit)
+{
+    if (!session || !stream
+        || (stream->registration != WTF_STREAM_REG_PENDING
+            && stream->registration != WTF_STREAM_REG_PENDING_FLOW_CONTROL)) {
+        return false;
+    }
+
+    if (stream->pending_prev) {
+        stream->pending_prev->pending_next = stream->pending_next;
+    } else {
+        session->pending_streams_head = stream->pending_next;
+    }
+    if (stream->pending_next) {
+        stream->pending_next->pending_prev = stream->pending_prev;
+    } else {
+        session->pending_streams_tail = stream->pending_prev;
+    }
+    stream->pending_prev = NULL;
+    stream->pending_next = NULL;
+
+    if (session->pending_stream_count > 0) {
+        session->pending_stream_count--;
+    }
+    if (release_fc_credit && stream->registration == WTF_STREAM_REG_PENDING_FLOW_CONTROL) {
+        uint64_t* count = stream->type == WTF_STREAM_BIDIRECTIONAL
+            ? &session->outgoing_streams_bidi
+            : &session->outgoing_streams_uni;
+        if (*count > 0) {
+            (*count)--;
+        }
+    }
+    stream->registration = WTF_STREAM_REG_NONE;
+    return true;
+}
 
 bool wtf_session_process_datagram(wtf_session* session, const uint8_t* data, size_t length)
 {
     if (!session || (!data && length > 0))
         return false;
 
-    if (session->destroyed || session->state == WTF_SESSION_CLOSED) {
+    mtx_lock(&session->streams_mutex);
+    if (!wtf_session_is_live(session) || session->state == WTF_SESSION_CLOSED) {
+        mtx_unlock(&session->streams_mutex);
         return false;
     }
+    wtf_session_callback_t callback = session->callback;
+    void* user_context = session->user_context;
+    mtx_unlock(&session->streams_mutex);
 
     if (wtf_connection_uses_original_draft02(session->connection)
-        && !atomic_load_explicit(&session->draft02_datagrams_registered, memory_order_acquire)) {
+        && atomic_load_explicit(&session->draft02_datagrams, memory_order_acquire)
+            != WTF_DRAFT02_DATAGRAMS_REGISTERED) {
         return true; // QUIC DATAGRAM can arrive before its registration capsule.
     }
 
@@ -29,13 +87,13 @@ bool wtf_session_process_datagram(wtf_session* session, const uint8_t* data, siz
         return false;
     }
 
-    if (session->callback) {
+    if (callback) {
         wtf_session_event_t event = {
             .type = WTF_SESSION_EVENT_DATAGRAM_RECEIVED,
             .session = (wtf_session_t*)session,
-            .user_context = session->user_context,
+            .user_context = user_context,
             .datagram_received = {.length = (uint32_t)length, .data = (const uint8_t*)data}};
-        session->callback(&event);
+        callback(&event);
     }
     return true;
 }
@@ -49,41 +107,19 @@ void wtf_session_retire(wtf_session* session)
     wtf_connection* conn = session->connection;
     bool release_owner = false;
     mtx_lock(&conn->sessions_mutex);
-    if (!session->retired) {
+    if (session->membership != WTF_SESSION_MEMBERSHIP_RETIRED) {
         session_map_erase(&conn->sessions, session->id);
-        session->retired = true;
-        release_owner = true;
-        if (conn->role == WTF_ENDPOINT_CLIENT) {
+        if (conn->role == WTF_ENDPOINT_CLIENT && conn->client) {
             wtf_client_note_session_closed(conn->client, session);
+        } else {
+            session->membership = WTF_SESSION_MEMBERSHIP_RETIRED;
         }
+        release_owner = true;
     }
     mtx_unlock(&conn->sessions_mutex);
     if (release_owner) {
         wtf_session_release(session);
     }
-}
-
-void wtf_session_shutdown(wtf_session* session, uint32_t error_code, const char* reason)
-{
-    if (!session || session->state == WTF_SESSION_CLOSED) {
-        return;
-    }
-
-    /* Keep the callback's borrowed handle alive after releasing the map owner. */
-    wtf_session_add_ref(session);
-    session->state = WTF_SESSION_CLOSED;
-    session->close_error_code = error_code;
-    wtf_session_abort_streams(session, WTF_WEBTRANSPORT_SESSION_GONE);
-    wtf_session_retire(session);
-    if (session->callback) {
-        wtf_session_event_t event = {
-            .type = WTF_SESSION_EVENT_DISCONNECTED,
-            .session = session,
-            .user_context = session->user_context,
-            .disconnected = {.error_code = error_code, .reason = reason}};
-        session->callback(&event);
-    }
-    wtf_session_release(session);
 }
 
 static void wtf_session_abort_streams(wtf_session* session, uint64_t error_code)
@@ -92,52 +128,140 @@ static void wtf_session_abort_streams(wtf_session* session, uint64_t error_code)
         return;
     }
 
+    wtf_stream* inline_streams[64];
+    wtf_stream** streams = inline_streams;
     size_t stream_count = 0;
-    wtf_stream** streams = NULL;
 
     mtx_lock(&session->streams_mutex);
-    stream_count = stream_map_size(&session->streams);
-    if (stream_count > 0) {
-        streams = malloc(sizeof(wtf_stream*) * stream_count);
-        if (streams) {
-            size_t stream_index = 0;
-            for (stream_map_itr itr = stream_map_first(&session->streams);
-                 !stream_map_is_end(itr) && stream_index < stream_count;
-                 itr = stream_map_next(itr)) {
-                wtf_stream* stream = itr.data->val;
-                wtf_stream_add_ref(stream);
-                streams[stream_index++] = stream;
-            }
-            stream_count = stream_index;
-        } else {
-            for (stream_map_itr itr = stream_map_first(&session->streams);
-                 !stream_map_is_end(itr); itr = stream_map_next(itr)) {
-                wtf_stream* stream = itr.data->val;
-                if (stream->quic_stream && session->connection && session->connection->context) {
-                    session->connection->context->quic_api->StreamShutdown(
-                        stream->quic_stream,
-                        QUIC_STREAM_SHUTDOWN_FLAG_ABORT_SEND
-                            | QUIC_STREAM_SHUTDOWN_FLAG_ABORT_RECEIVE,
-                        error_code);
-                }
-            }
-            stream_count = 0;
+    size_t total_count = stream_map_size(&session->streams) + session->pending_stream_count;
+    if (total_count > ARRAYSIZE(inline_streams)) {
+        streams = malloc(sizeof(wtf_stream*) * total_count);
+    }
+
+    if (streams) {
+        for (stream_map_itr itr = stream_map_first(&session->streams);
+             !stream_map_is_end(itr) && stream_count < total_count;
+             itr = stream_map_next(itr)) {
+            wtf_stream* stream = itr.data->val;
+            wtf_stream_add_ref(stream);
+            streams[stream_count++] = stream;
+        }
+        while (session->pending_streams_head && stream_count < total_count) {
+            wtf_stream* stream = session->pending_streams_head;
+            wtf_session_unlink_pending_stream_locked(session, stream, false);
+            streams[stream_count++] = stream; // Transfers pending-list ref.
         }
     }
     mtx_unlock(&session->streams_mutex);
 
-    for (size_t i = 0; i < stream_count; i++) {
-        wtf_stream* stream = streams[i];
-        if (stream->quic_stream && session->connection && session->connection->context) {
-            session->connection->context->quic_api->StreamShutdown(
-                stream->quic_stream,
-                QUIC_STREAM_SHUTDOWN_FLAG_ABORT_SEND | QUIC_STREAM_SHUTDOWN_FLAG_ABORT_RECEIVE,
-                error_code);
+    if (streams) {
+        for (size_t i = 0; i < stream_count; i++) {
+            wtf_stream_abort_internal(streams[i], error_code);
+            wtf_stream_release(streams[i]);
         }
-        wtf_stream_release(stream);
+        if (streams != inline_streams) {
+            free(streams);
+        }
+        return;
     }
 
-    free(streams);
+    // Allocation fallback: drain pending streams without holding streams_mutex across aborts.
+    for (;;) {
+        mtx_lock(&session->streams_mutex);
+        wtf_stream* pending = session->pending_streams_head;
+        if (pending) {
+            wtf_session_unlink_pending_stream_locked(session, pending, false);
+        }
+        mtx_unlock(&session->streams_mutex);
+        if (!pending) {
+            break;
+        }
+        wtf_stream_abort_internal(pending, error_code);
+        wtf_stream_release(pending);
+    }
+
+    mtx_lock(&session->streams_mutex);
+    for (stream_map_itr itr = stream_map_first(&session->streams); !stream_map_is_end(itr);
+         itr = stream_map_next(itr)) {
+        wtf_stream_abort_internal(itr.data->val, error_code);
+    }
+    mtx_unlock(&session->streams_mutex);
+}
+
+static void wtf_session_abort_and_retire(wtf_session* session, uint32_t error_code,
+                                         const char* reason, uint64_t stream_abort_code,
+                                         const wtf_connect_response* response)
+{
+    /* Keep the callback's borrowed handle alive after releasing the map owner. */
+    wtf_session_add_ref(session);
+
+    mtx_lock(&session->streams_mutex);
+    wtf_session_callback_t callback = session->callback;
+    void* user_context = session->user_context;
+    mtx_unlock(&session->streams_mutex);
+
+    wtf_session_abort_streams(session, stream_abort_code);
+    wtf_session_retire(session);
+
+    if (callback) {
+        wtf_session_event_t event = {
+            .type = WTF_SESSION_EVENT_DISCONNECTED,
+            .session = (wtf_session_t*)session,
+            .user_context = user_context,
+            .disconnected = {
+                .error_code = error_code,
+                .reason = reason,
+                .status_code = response ? response->status_code : 0,
+                .headers = response ? response->headers : NULL,
+                .header_count = response ? response->header_count : 0,
+            },
+        };
+        callback(&event);
+    }
+
+    wtf_session_release(session);
+}
+
+static void wtf_session_terminate(wtf_session* session, uint32_t error_code, const char* reason,
+                                  bool take_reason_ownership, uint64_t stream_abort_code,
+                                  const wtf_connect_response* response)
+{
+    if (!session) {
+        if (take_reason_ownership) {
+            free((char*)reason);
+        }
+        return;
+    }
+
+    mtx_lock(&session->streams_mutex);
+    if (!wtf_session_is_live(session) || session->state == WTF_SESSION_CLOSED) {
+        mtx_unlock(&session->streams_mutex);
+        if (take_reason_ownership) {
+            free((char*)reason);
+        }
+        return;
+    }
+    session->state = WTF_SESSION_CLOSED;
+    session->close_error_code = error_code;
+    if (take_reason_ownership) {
+        free(session->close_reason);
+        session->close_reason = (char*)reason;
+    }
+    mtx_unlock(&session->streams_mutex);
+
+    wtf_session_abort_and_retire(session, error_code, reason, stream_abort_code, response);
+}
+
+void wtf_session_shutdown(wtf_session* session, uint32_t error_code, const char* reason)
+{
+    wtf_session_terminate(session, error_code, reason, false, WTF_WEBTRANSPORT_SESSION_GONE, NULL);
+}
+
+void wtf_session_shutdown_with_response(wtf_session* session, uint32_t error_code,
+                                        const char* reason, const wtf_connect_response* response)
+{
+    wtf_session_terminate(session, error_code, reason, false, WTF_WEBTRANSPORT_SESSION_GONE,
+                          response);
 }
 
 static bool wtf_session_uses_flow_control(const wtf_session* session)
@@ -177,7 +301,7 @@ static wtf_result_t wtf_session_send_flow_control_capsule(wtf_session* session, 
 
 void wtf_session_fail_flow_control(wtf_session* session)
 {
-    if (!session || session->destroyed || session->state == WTF_SESSION_CLOSED) {
+    if (!wtf_session_is_live(session)) {
         return;
     }
 
@@ -185,20 +309,8 @@ void wtf_session_fail_flow_control(wtf_session* session)
                   "Closing session %llu due to WebTransport flow-control violation",
                   (unsigned long long)session->id);
 
-    wtf_session_add_ref(session);
-    session->state = WTF_SESSION_CLOSED;
-    wtf_session_abort_streams(session, WTF_WEBTRANSPORT_FLOW_CONTROL_ERROR);
-    wtf_session_retire(session);
-
-    if (session->callback) {
-        wtf_session_event_t event = {
-            .type = WTF_SESSION_EVENT_DISCONNECTED,
-            .session = (wtf_session_t*)session,
-            .user_context = session->user_context,
-            .disconnected = {.error_code = 0, .reason = "flow control error"}};
-        session->callback(&event);
-    }
-    wtf_session_release(session);
+    wtf_session_terminate(session, 0, "flow control error", false,
+                          WTF_WEBTRANSPORT_FLOW_CONTROL_ERROR, NULL);
 }
 
 bool wtf_session_accept_incoming_data(wtf_session* session, uint64_t length)
@@ -256,16 +368,35 @@ bool wtf_session_accept_incoming_data(wtf_session* session, uint64_t length)
     return accepted;
 }
 
-bool wtf_session_reserve_outgoing_stream(wtf_session* session, wtf_stream_type_t type)
+typedef enum {
+    WTF_RESERVE_OK,
+    WTF_RESERVE_INVALID_STATE,
+    WTF_RESERVE_LOCAL_LIMIT,
+    WTF_RESERVE_PEER_LIMIT
+} wtf_stream_reserve_result_t;
+
+static wtf_stream_reserve_result_t wtf_session_reserve_outgoing_stream(
+    wtf_session* session, wtf_stream_type_t type, wtf_stream_registration_t* registration)
 {
-    if (!session) {
-        return false;
+    if (!session || !registration) {
+        return WTF_RESERVE_INVALID_STATE;
+    }
+    *registration = WTF_STREAM_REG_NONE;
+
+    wtf_stream_reserve_result_t result = WTF_RESERVE_LOCAL_LIMIT;
+    uint64_t blocked_limit = 0;
+
+    mtx_lock(&session->streams_mutex);
+    if (!wtf_session_is_live(session) || session->state != WTF_SESSION_CONNECTED
+        || !wtf_connection_is_live(session->connection)) {
+        mtx_unlock(&session->streams_mutex);
+        return WTF_RESERVE_INVALID_STATE;
     }
 
-    bool reserved = false;
-    mtx_lock(&session->streams_mutex);
-
-    if (wtf_session_uses_flow_control(session)) {
+    size_t active_streams = stream_map_size(&session->streams) + session->pending_stream_count;
+    if (active_streams >= session->max_streams) {
+        result = WTF_RESERVE_LOCAL_LIMIT;
+    } else if (wtf_session_uses_flow_control(session)) {
         uint64_t* count = type == WTF_STREAM_BIDIRECTIONAL ? &session->outgoing_streams_bidi
                                                            : &session->outgoing_streams_uni;
         uint64_t limit = type == WTF_STREAM_BIDIRECTIONAL ? session->remote_max_streams_bidi
@@ -273,47 +404,60 @@ bool wtf_session_reserve_outgoing_stream(wtf_session* session, wtf_stream_type_t
         if (*count < limit) {
             (*count)++;
             session->pending_stream_count++;
-            reserved = true;
+            *registration = WTF_STREAM_REG_PENDING_FLOW_CONTROL;
+            result = WTF_RESERVE_OK;
+        } else {
+            blocked_limit = limit;
+            result = WTF_RESERVE_PEER_LIMIT;
         }
-    } else if (stream_map_size(&session->streams) + session->pending_stream_count
-               < session->max_streams) {
+    } else {
         session->pending_stream_count++;
-        reserved = true;
+        *registration = WTF_STREAM_REG_PENDING;
+        result = WTF_RESERVE_OK;
     }
-
     mtx_unlock(&session->streams_mutex);
 
-    if (!reserved && wtf_session_uses_flow_control(session)) {
-        uint64_t limit = type == WTF_STREAM_BIDIRECTIONAL ? session->remote_max_streams_bidi
-                                                          : session->remote_max_streams_uni;
+    if (result == WTF_RESERVE_PEER_LIMIT) {
         wtf_session_send_flow_control_capsule(
             session,
             type == WTF_STREAM_BIDIRECTIONAL ? WTF_CAPSULE_WT_STREAMS_BLOCKED_BIDI
                                              : WTF_CAPSULE_WT_STREAMS_BLOCKED_UNI,
-            limit);
+            blocked_limit);
     }
 
-    return reserved;
+    return result;
 }
 
-void wtf_session_release_outgoing_stream(wtf_session* session, wtf_stream_type_t type)
+static void wtf_session_release_uncommitted_stream_locked(wtf_session* session,
+                                                          wtf_stream_type_t type,
+                                                          wtf_stream_registration_t registration)
 {
-    if (!session) {
+    if (!session
+        || (registration != WTF_STREAM_REG_PENDING
+            && registration != WTF_STREAM_REG_PENDING_FLOW_CONTROL)) {
         return;
     }
 
-    mtx_lock(&session->streams_mutex);
     if (session->pending_stream_count > 0) {
         session->pending_stream_count--;
     }
-
-    if (wtf_session_uses_flow_control(session)) {
+    if (registration == WTF_STREAM_REG_PENDING_FLOW_CONTROL) {
         uint64_t* count = type == WTF_STREAM_BIDIRECTIONAL ? &session->outgoing_streams_bidi
                                                            : &session->outgoing_streams_uni;
         if (*count > 0) {
             (*count)--;
         }
     }
+}
+
+static void wtf_session_release_uncommitted_stream(wtf_session* session, wtf_stream_type_t type,
+                                                   wtf_stream_registration_t registration)
+{
+    if (!session) {
+        return;
+    }
+    mtx_lock(&session->streams_mutex);
+    wtf_session_release_uncommitted_stream_locked(session, type, registration);
     mtx_unlock(&session->streams_mutex);
 }
 
@@ -367,16 +511,18 @@ bool wtf_session_reserve_outgoing_data(wtf_session* session, uint64_t length)
     }
 
     bool reserved = false;
+    uint64_t blocked_limit = 0;
     mtx_lock(&session->streams_mutex);
     if (length <= session->remote_max_data && session->sent_data <= session->remote_max_data - length) {
         session->sent_data += length;
         reserved = true;
+    } else {
+        blocked_limit = session->remote_max_data;
     }
     mtx_unlock(&session->streams_mutex);
 
     if (!reserved) {
-        wtf_session_send_flow_control_capsule(session, WTF_CAPSULE_WT_DATA_BLOCKED,
-                                             session->remote_max_data);
+        wtf_session_send_flow_control_capsule(session, WTF_CAPSULE_WT_DATA_BLOCKED, blocked_limit);
     }
 
     return reserved;
@@ -411,18 +557,33 @@ static void wtf_session_dispose(wtf_session* session)
         return;
     }
 
-    if (session->destroyed) {
+    if (atomic_exchange_explicit(&session->lifecycle, WTF_LIFECYCLE_DISPOSED, memory_order_acq_rel)
+        != WTF_LIFECYCLE_LIVE) {
         return;
     }
-    session->destroyed = true;
 
-    mtx_lock(&session->streams_mutex);
-    for (stream_map_itr itr = stream_map_first(&session->streams); !stream_map_is_end(itr);
-         itr = stream_map_next(itr)) {
-        wtf_stream_destroy(itr.data->val);
+    for (;;) {
+        wtf_stream* stream = NULL;
+        mtx_lock(&session->streams_mutex);
+        if (session->pending_streams_head) {
+            stream = session->pending_streams_head;
+            wtf_session_unlink_pending_stream_locked(session, stream, false);
+        } else {
+            stream_map_itr itr = stream_map_first(&session->streams);
+            if (!stream_map_is_end(itr)) {
+                stream = itr.data->val;
+                stream->registration = WTF_STREAM_REG_NONE;
+                stream_map_erase(&session->streams, itr.data->key);
+            }
+        }
+        if (!stream) {
+            stream_map_cleanup(&session->streams);
+            mtx_unlock(&session->streams_mutex);
+            break;
+        }
+        mtx_unlock(&session->streams_mutex);
+        wtf_stream_destroy(stream);
     }
-    stream_map_cleanup(&session->streams);
-    mtx_unlock(&session->streams_mutex);
 }
 
 void wtf_session_release(wtf_session* session)
@@ -472,8 +633,25 @@ void wtf_session_unref(wtf_session_t* session)
 wtf_result_t wtf_session_send_capsule(wtf_session* session, uint64_t type, const uint8_t* data,
                                       size_t length)
 {
-    if (!session || session->destroyed || !session->connection || session->connection->destroyed
-        || !session->connect_stream || !session->connect_stream->quic_stream) {
+    if (!wtf_session_is_live(session) || !wtf_connection_is_live(session->connection)) {
+        return WTF_ERROR_INVALID_PARAMETER;
+    }
+
+    mtx_lock(&session->streams_mutex);
+    wtf_http3_stream* connect_stream = session->connect_stream;
+    if (connect_stream) {
+        wtf_http3_stream_add_ref(connect_stream);
+    }
+    mtx_unlock(&session->streams_mutex);
+
+    if (!connect_stream) {
+        return WTF_ERROR_INVALID_PARAMETER;
+    }
+
+    HQUIC handle = NULL;
+    const QUIC_API_TABLE* api = NULL;
+    if (!wtf_http3_stream_pin_handle(connect_stream, &handle, &api)) {
+        wtf_http3_stream_release(connect_stream);
         return WTF_ERROR_INVALID_PARAMETER;
     }
 
@@ -488,6 +666,8 @@ wtf_result_t wtf_session_send_capsule(wtf_session* session, uint64_t type, const
     wtf_result_t context_result = wtf_internal_send_context_create(total_size, &send_ctx,
                                                                    &capsule_data);
     if (context_result != WTF_SUCCESS) {
+        wtf_http3_stream_unpin_handle(connect_stream);
+        wtf_http3_stream_release(connect_stream);
         return context_result;
     }
 
@@ -499,12 +679,16 @@ wtf_result_t wtf_session_send_capsule(wtf_session* session, uint64_t type, const
     current_pos = wtf_varint_encode(type, current_pos);
     if (current_pos > buffer_end) {
         wtf_internal_send_context_destroy(send_ctx);
+        wtf_http3_stream_unpin_handle(connect_stream);
+        wtf_http3_stream_release(connect_stream);
         return WTF_ERROR_INTERNAL;
     }
 
     current_pos = wtf_varint_encode(length, current_pos);
     if (current_pos > buffer_end) {
         wtf_internal_send_context_destroy(send_ctx);
+        wtf_http3_stream_unpin_handle(connect_stream);
+        wtf_http3_stream_release(connect_stream);
         return WTF_ERROR_INTERNAL;
     }
 
@@ -512,9 +696,11 @@ wtf_result_t wtf_session_send_capsule(wtf_session* session, uint64_t type, const
         memcpy(current_pos, data, length);
     }
 
-    QUIC_STATUS status = session->connection->context->quic_api->StreamSend(
-        session->connect_stream->quic_stream, (QUIC_BUFFER*)send_ctx->buffers, 1,
-        QUIC_SEND_FLAG_NONE, send_ctx);
+    QUIC_STATUS status = api->StreamSend(
+        handle, (QUIC_BUFFER*)send_ctx->buffers, 1, QUIC_SEND_FLAG_NONE, send_ctx);
+
+    wtf_http3_stream_unpin_handle(connect_stream);
+    wtf_http3_stream_release(connect_stream);
 
     if (QUIC_FAILED(status)) {
         wtf_internal_send_context_destroy(send_ctx);
@@ -529,7 +715,7 @@ bool wtf_session_process_capsule(wtf_session* session, const wtf_capsule* capsul
     if (!session || !capsule)
         return false;
 
-    if (session->destroyed) {
+    if (!wtf_session_is_live(session)) {
         return false;
     }
 
@@ -633,19 +819,30 @@ bool wtf_session_process_capsule(wtf_session* session, const wtf_capsule* capsul
             WTF_LOG_INFO(session->connection->context, "session",
                          "Session %llu received DRAIN capsule", (unsigned long long)session->id);
 
-            if (session->state == WTF_SESSION_CONNECTED) {
-                session->state = WTF_SESSION_DRAINING;
+            wtf_session_callback_t callback = NULL;
+            void* user_context = NULL;
+            wtf_session_state_t prev_state = WTF_SESSION_CLOSED;
 
-                if (session->callback) {
+            mtx_lock(&session->streams_mutex);
+            prev_state = session->state;
+            if (prev_state == WTF_SESSION_CONNECTED) {
+                session->state = WTF_SESSION_DRAINING;
+                callback = session->callback;
+                user_context = session->user_context;
+            }
+            mtx_unlock(&session->streams_mutex);
+
+            if (prev_state == WTF_SESSION_CONNECTED) {
+                if (callback) {
                     wtf_session_event_t event = {.type = WTF_SESSION_EVENT_DRAINING,
                                                  .session = (wtf_session_t*)session,
-                                                 .user_context = session->user_context};
-                    session->callback(&event);
+                                                 .user_context = user_context};
+                    callback(&event);
                 }
             } else {
                 WTF_LOG_TRACE(session->connection->context, "session",
                               "Ignoring DRAIN capsule - session %llu is in state %d",
-                              (unsigned long long)session->id, session->state);
+                              (unsigned long long)session->id, prev_state);
             }
 
             return true;
@@ -686,12 +883,8 @@ bool wtf_session_process_capsule(wtf_session* session, const wtf_capsule* capsul
                          "Session %llu received CLOSE capsule: error=%u, reason='%s'",
                          (unsigned long long)session->id, error_code, reason ? reason : "");
 
-            session->close_error_code = error_code;
-            if (session->close_reason) {
-                free(session->close_reason);
-            }
-            session->close_reason = reason;
-            wtf_session_shutdown(session, error_code, reason);
+            wtf_session_terminate(session, error_code, reason, true, WTF_WEBTRANSPORT_SESSION_GONE,
+                                  NULL);
 
             return true;
         }
@@ -716,10 +909,12 @@ wtf_session* wtf_session_create(wtf_connection* conn, wtf_http3_stream* connect_
 
     memset(session, 0, sizeof(*session));
     atomic_init(&session->ref_count, 1);
-    atomic_init(&session->draft02_datagrams_registered, false);
+    atomic_init(&session->lifecycle, WTF_LIFECYCLE_LIVE);
+    atomic_init(&session->draft02_datagrams, WTF_DRAFT02_DATAGRAMS_UNREGISTERED);
     session->connection = conn;
     session->connect_stream = connect_stream;
     session->state = WTF_SESSION_HANDSHAKING;
+    session->membership = WTF_SESSION_MEMBERSHIP_ACTIVE;
     session->id = connect_stream->id;
     session->max_streams = conn->max_streams_per_session;
     if (session->max_streams == 0) {
@@ -727,10 +922,7 @@ wtf_session* wtf_session_create(wtf_connection* conn, wtf_http3_stream* connect_
     }
     session->local_max_streams_bidi = conn->local_settings.wt_initial_max_streams_bidi;
     session->local_max_streams_uni = conn->local_settings.wt_initial_max_streams_uni;
-    session->remote_max_streams_bidi = conn->peer_settings.wt_initial_max_streams_bidi;
-    session->remote_max_streams_uni = conn->peer_settings.wt_initial_max_streams_uni;
     session->local_max_data = conn->local_settings.wt_initial_max_data;
-    session->remote_max_data = conn->peer_settings.wt_initial_max_data;
 
     stream_map_init(&session->streams);
 
@@ -752,17 +944,9 @@ wtf_result_t wtf_session_close(wtf_session_t* session, uint32_t error_code, cons
     }
 
     wtf_session* sess = (wtf_session*)session;
-    if (sess->destroyed || !sess->connection || sess->connection->destroyed) {
+    if (!wtf_session_is_live(sess) || !wtf_connection_is_live(sess->connection)) {
         return WTF_ERROR_INVALID_STATE;
     }
-
-    if (sess->state == WTF_SESSION_CLOSED) {
-        return WTF_ERROR_INVALID_STATE;
-    }
-
-    WTF_LOG_INFO(sess->connection->context, "session",
-                 "Closing session %llu with error %u: %s", (unsigned long long)sess->id, error_code,
-                 reason ? reason : "");
 
     size_t reason_len = 0;
     char* close_reason = NULL;
@@ -781,14 +965,25 @@ wtf_result_t wtf_session_close(wtf_session_t* session, uint32_t error_code, cons
         }
     }
 
-    wtf_session_add_ref(sess);
-    sess->state = WTF_SESSION_DRAINING;
-    sess->close_error_code = error_code;
-
-    if (sess->close_reason) {
-        free(sess->close_reason);
+    mtx_lock(&sess->streams_mutex);
+    if (!wtf_session_is_live(sess) || !wtf_connection_is_live(sess->connection)
+        || sess->state == WTF_SESSION_CLOSED) {
+        mtx_unlock(&sess->streams_mutex);
+        free(close_reason);
+        return WTF_ERROR_INVALID_STATE;
     }
+    sess->state = WTF_SESSION_CLOSED;
+    sess->close_error_code = error_code;
+    free(sess->close_reason);
     sess->close_reason = close_reason;
+    uint64_t session_id = sess->id;
+    mtx_unlock(&sess->streams_mutex);
+
+    WTF_LOG_INFO(sess->connection->context, "session",
+                 "Closing session %llu with error %u: %s", (unsigned long long)session_id,
+                 error_code, close_reason ? close_reason : "");
+
+    wtf_session_add_ref(sess);
 
     uint8_t close_data[WTF_CLOSE_ERROR_CODE_LENGTH + WTF_MAX_CLOSE_REASON_LENGTH];
     uint32_t close_len = WTF_CLOSE_ERROR_CODE_LENGTH;
@@ -799,27 +994,40 @@ wtf_result_t wtf_session_close(wtf_session_t* session, uint32_t error_code, cons
     close_data[3] = (uint8_t)(error_code);
 
     if (reason_len > 0) {
-        memcpy(close_data + WTF_CLOSE_ERROR_CODE_LENGTH, reason, reason_len);
+        memcpy(close_data + WTF_CLOSE_ERROR_CODE_LENGTH, close_reason, reason_len);
         close_len += (uint32_t)reason_len;
     }
 
     wtf_result_t result = wtf_session_send_capsule(sess, WTF_CAPSULE_CLOSE_WEBTRANSPORT_SESSION,
                                                    close_data, close_len);
 
-    if (result == WTF_SUCCESS && sess->connect_stream && sess->connect_stream->quic_stream) {
-        WTF_LOG_DEBUG(sess->connection->context, "session",
-                      "Sending FIN on CONNECT stream after CLOSE_WEBTRANSPORT_SESSION");
+    if (result == WTF_SUCCESS) {
+        mtx_lock(&sess->streams_mutex);
+        wtf_http3_stream* connect_stream = sess->connect_stream;
+        if (connect_stream) {
+            wtf_http3_stream_add_ref(connect_stream);
+        }
+        mtx_unlock(&sess->streams_mutex);
 
-        QUIC_STATUS status = sess->connection->context->quic_api->StreamSend(
-            sess->connect_stream->quic_stream, NULL, 0, QUIC_SEND_FLAG_FIN, NULL);
-
-        if (QUIC_FAILED(status)) {
-            WTF_LOG_WARN(sess->connection->context, "session",
-                         "Failed to send FIN after CLOSE capsule: 0x%x", status);
+        if (connect_stream) {
+            HQUIC handle = NULL;
+            const QUIC_API_TABLE* api = NULL;
+            if (wtf_http3_stream_pin_handle(connect_stream, &handle, &api)) {
+                WTF_LOG_DEBUG(sess->connection->context, "session",
+                              "Sending FIN on CONNECT stream after CLOSE_WEBTRANSPORT_SESSION");
+                QUIC_STATUS status = api->StreamSend(handle, NULL, 0, QUIC_SEND_FLAG_FIN, NULL);
+                if (QUIC_FAILED(status)) {
+                    WTF_LOG_WARN(sess->connection->context, "session",
+                                 "Failed to send FIN after CLOSE capsule: 0x%x", status);
+                }
+                wtf_http3_stream_unpin_handle(connect_stream);
+            }
+            wtf_http3_stream_release(connect_stream);
         }
     }
 
-    wtf_session_shutdown(sess, error_code, sess->close_reason);
+    wtf_session_abort_and_retire(sess, error_code, close_reason, WTF_WEBTRANSPORT_SESSION_GONE,
+                                 NULL);
     wtf_session_release(sess);
 
     return result;
@@ -828,9 +1036,9 @@ wtf_result_t wtf_session_close(wtf_session_t* session, uint32_t error_code, cons
 void wtf_session_cleanup_datagram_send_context(wtf_internal_send_context* send_ctx)
 {
     wtf_session* session = NULL;
-    if (send_ctx && send_ctx->owns_session_ref) {
+    if (send_ctx && (send_ctx->flags & WTF_SEND_FLAG_OWNS_SESSION_REF) != 0) {
         session = send_ctx->session;
-        send_ctx->owns_session_ref = false;
+        send_ctx->flags &= ~WTF_SEND_FLAG_OWNS_SESSION_REF;
         send_ctx->session = NULL;
     }
 
@@ -861,11 +1069,6 @@ static wtf_result_t wtf_session_send_datagram_internal(wtf_session* session,
         goto cleanup;
     }
 
-    if (session->destroyed || !session->connection || session->connection->destroyed) {
-        result = WTF_ERROR_INVALID_STATE;
-        goto cleanup;
-    }
-
     size_t total_data_size = 0;
     for (uint32_t i = 0; i < buffer_count; i++) {
         if (data[i].data == NULL && data[i].length > 0) {
@@ -879,28 +1082,36 @@ static wtf_result_t wtf_session_send_datagram_internal(wtf_session* session,
         total_data_size += data[i].length;
     }
 
-    if (session->state != WTF_SESSION_CONNECTED) {
+    uint64_t session_id = 0;
+    mtx_lock(&session->streams_mutex);
+    if (!wtf_session_is_live(session) || !wtf_connection_is_live(session->connection)
+        || session->state != WTF_SESSION_CONNECTED) {
+        mtx_unlock(&session->streams_mutex);
         result = WTF_ERROR_INVALID_STATE;
         goto cleanup;
     }
-
     conn = session->connection;
+    session_id = session->id;
+    mtx_unlock(&session->streams_mutex);
+
     if (wtf_connection_uses_original_draft02(conn)
-        && !atomic_load_explicit(&session->draft02_datagrams_registered, memory_order_acquire)) {
+        && atomic_load_explicit(&session->draft02_datagrams, memory_order_acquire)
+            != WTF_DRAFT02_DATAGRAMS_REGISTERED) {
         result = WTF_ERROR_INVALID_STATE;
         goto cleanup;
     }
-    if (!conn->peer_settings.h3_datagram_enabled) {
+    if (!wtf_settings_has_capability(&conn->peer_settings, WTF_CAP_H3_DATAGRAM_ANY)) {
         result = WTF_ERROR_PROTOCOL_VIOLATION;
         goto cleanup;
     }
 
-    if (!atomic_load_explicit(&conn->datagram_send_enabled, memory_order_acquire)) {
+    if (atomic_load_explicit(&conn->datagram_send_state, memory_order_acquire)
+        != WTF_DATAGRAM_AVAILABLE) {
         result = WTF_ERROR_PROTOCOL_VIOLATION;
         goto cleanup;
     }
 
-    uint64_t quarter_stream_id = session->id / 4;
+    uint64_t quarter_stream_id = session_id / 4;
     size_t header_size = wtf_varint_size(quarter_stream_id);
     if (header_size > SIZE_MAX - total_data_size) {
         result = WTF_ERROR_INVALID_PARAMETER;
@@ -929,7 +1140,6 @@ static wtf_result_t wtf_session_send_datagram_internal(wtf_session* session,
     uint32_t total_buffer_count = buffer_count + 1;
     if (total_buffer_count <= WTF_INLINE_SEND_BUFFERS) {
         send_ctx->buffers = send_ctx->inline_buffers;
-        send_ctx->buffers_inline = true;
         memset(send_ctx->inline_buffers, 0, sizeof(send_ctx->inline_buffers));
     } else {
         send_ctx->buffers = calloc(total_buffer_count, sizeof(wtf_buffer_t));
@@ -943,9 +1153,9 @@ static wtf_result_t wtf_session_send_datagram_internal(wtf_session* session,
 
     send_ctx->session = session;
     wtf_session_add_ref(session);
-    send_ctx->owns_session_ref = true;
-    send_ctx->internal_send = false;
-    send_ctx->owns_buffer_data = copy_payload;
+    send_ctx->origin = WTF_SEND_ORIGIN_APP;
+    send_ctx->flags = WTF_SEND_FLAG_OWNS_SESSION_REF
+        | (copy_payload ? WTF_SEND_FLAG_OWNS_DATA : WTF_SEND_FLAG_NONE);
     send_ctx->app_buffer_offset = 1;
     send_ctx->operation_context = operation_context;
     send_ctx->count = total_buffer_count;
@@ -955,7 +1165,7 @@ static wtf_result_t wtf_session_send_datagram_internal(wtf_session* session,
 
     // Encode quarter stream ID into header buffer
     uint8_t* end_pos = wtf_varint_encode(quarter_stream_id, header_buffer);
-    if ((size_t) (end_pos - header_buffer) != header_size) {
+    if ((size_t)(end_pos - header_buffer) != header_size) {
         result = WTF_ERROR_INTERNAL;
         goto cleanup;
     }
@@ -982,9 +1192,18 @@ static wtf_result_t wtf_session_send_datagram_internal(wtf_session* session,
         send_ctx->buffers[i + 1].data = payload_copy;
     }
 
-    QUIC_STATUS status = conn->context->quic_api->DatagramSend(
-        conn->quic_connection, (QUIC_BUFFER*)send_ctx->buffers, total_buffer_count,
-        QUIC_SEND_FLAG_NONE, send_ctx);
+    HQUIC quic_connection = NULL;
+    const QUIC_API_TABLE* api = NULL;
+    bool conn_pinned = false;
+    if (!wtf_connection_pin_transport(conn, &quic_connection, &api, &conn_pinned)) {
+        result = WTF_ERROR_INVALID_STATE;
+        goto cleanup;
+    }
+
+    QUIC_STATUS status = api->DatagramSend(
+        quic_connection, (QUIC_BUFFER*)send_ctx->buffers, total_buffer_count, QUIC_SEND_FLAG_NONE,
+        send_ctx);
+    wtf_connection_unpin_transport(conn, api->ConnectionClose, conn_pinned);
 
     if (QUIC_SUCCEEDED(status)) {
         return WTF_SUCCESS;
@@ -1032,15 +1251,13 @@ wtf_result_t wtf_session_create_stream(wtf_session_t* session, wtf_stream_type_t
     *stream = NULL;
 
     wtf_session* sess = (wtf_session*)session;
-    if (sess->destroyed || !sess->connection || sess->connection->destroyed) {
+    wtf_stream_registration_t reserved_reg = WTF_STREAM_REG_NONE;
+    wtf_stream_reserve_result_t reserve_result = wtf_session_reserve_outgoing_stream(
+        sess, type, &reserved_reg);
+    if (reserve_result == WTF_RESERVE_INVALID_STATE) {
         return WTF_ERROR_INVALID_STATE;
     }
-
-    if (sess->state != WTF_SESSION_CONNECTED) {
-        return WTF_ERROR_INVALID_STATE;
-    }
-
-    if (!wtf_session_reserve_outgoing_stream(sess, type)) {
+    if (reserve_result != WTF_RESERVE_OK) {
         WTF_LOG_WARN(sess->connection->context, "stream",
                      "Session %llu has reached stream limit %u", (unsigned long long)sess->id,
                      sess->max_streams);
@@ -1054,7 +1271,7 @@ wtf_result_t wtf_session_create_stream(wtf_session_t* session, wtf_stream_type_t
 
     wtf_stream* wt_stream = wtf_stream_create(sess, UINT64_MAX, type);
     if (!wt_stream) {
-        wtf_session_release_outgoing_stream(sess, type);
+        wtf_session_release_uncommitted_stream(sess, type, reserved_reg);
         return WTF_ERROR_OUT_OF_MEMORY;
     }
     wt_stream->callback = callback;
@@ -1067,31 +1284,72 @@ wtf_result_t wtf_session_create_stream(wtf_session_t* session, wtf_stream_type_t
         stream_open_flags = QUIC_STREAM_OPEN_FLAG_UNIDIRECTIONAL;
     }
 
-    HQUIC quic_stream;
-    QUIC_STATUS status = conn->context->quic_api->StreamOpen(
-        conn->quic_connection, stream_open_flags, wtf_upgraded_stream_callback, wt_stream,
-        &quic_stream);
+    HQUIC quic_connection = NULL;
+    const QUIC_API_TABLE* api = NULL;
+    bool conn_pinned = false;
+    if (!wtf_connection_pin_transport(conn, &quic_connection, &api, &conn_pinned)) {
+        wtf_session_release_uncommitted_stream(sess, type, reserved_reg);
+        wtf_stream_destroy(wt_stream);
+        return WTF_ERROR_INVALID_STATE;
+    }
+
+    HQUIC quic_stream = NULL;
+    QUIC_STATUS status = api->StreamOpen(
+        quic_connection, stream_open_flags, wtf_upgraded_stream_callback, wt_stream, &quic_stream);
+    wtf_connection_unpin_transport(conn, api->ConnectionClose, conn_pinned);
 
     if (QUIC_FAILED(status)) {
         WTF_LOG_ERROR(conn->context, "stream",
                       "StreamOpen failed for WebTransport %s stream on session %llu: 0x%x",
                       type == WTF_STREAM_BIDIRECTIONAL ? "bidirectional" : "unidirectional",
                       (unsigned long long)sess->id, status);
-        wtf_session_release_outgoing_stream(sess, type);
+        wtf_session_release_uncommitted_stream(sess, type, reserved_reg);
         wtf_stream_destroy(wt_stream);
         return wtf_quic_status_to_result(status);
     }
 
-    wt_stream->quic_stream = quic_stream;
-    wtf_stream_add_ref(wt_stream);
+    mtx_lock(&sess->streams_mutex);
+    if (!wtf_session_is_live(sess) || sess->state != WTF_SESSION_CONNECTED) {
+        wtf_session_release_uncommitted_stream_locked(sess, type, reserved_reg);
+        mtx_unlock(&sess->streams_mutex);
+        wt_stream->quic_stream = quic_stream;
+        wtf_stream_destroy(wt_stream);
+        return WTF_ERROR_INVALID_STATE;
+    }
 
-    wtf_result_t start_result = wtf_stream_start(wt_stream);
+    wt_stream->quic_stream = quic_stream;
+    wt_stream->registration = reserved_reg;
+    wt_stream->pending_prev = sess->pending_streams_tail;
+    wt_stream->pending_next = NULL;
+    if (sess->pending_streams_tail) {
+        sess->pending_streams_tail->pending_next = wt_stream;
+    } else {
+        sess->pending_streams_head = wt_stream;
+    }
+    sess->pending_streams_tail = wt_stream;
+    wtf_stream_add_ref(wt_stream); // Transport callback owner.
+    wtf_stream_add_ref(wt_stream); // Pending-start list owner.
+    mtx_unlock(&sess->streams_mutex);
+
+    bool started = false;
+    wtf_result_t start_result = wtf_stream_start(wt_stream, &started);
     if (start_result != WTF_SUCCESS) {
         WTF_LOG_ERROR(conn->context, "stream",
                       "Failed to start WebTransport stream with header: %s",
                       wtf_result_to_string(start_result));
-        wtf_session_release_outgoing_stream(sess, type);
-        wtf_stream_destroy(wt_stream);
+        mtx_lock(&sess->streams_mutex);
+        bool unlinked = wtf_session_unlink_pending_stream_locked(sess, wt_stream, !started);
+        mtx_unlock(&sess->streams_mutex);
+        if (unlinked) {
+            wtf_stream_release(wt_stream);
+        }
+        if (started) {
+            wtf_stream_abort_internal(wt_stream, WTF_H3_INTERNAL_ERROR);
+            wtf_stream_release(wt_stream);
+        } else {
+            wtf_stream_release(wt_stream); // Drop transport owner ref (never started).
+            wtf_stream_destroy(wt_stream); // Dispose handle and drop caller ref.
+        }
         return start_result;
     }
 
@@ -1111,24 +1369,29 @@ wtf_result_t wtf_session_drain(wtf_session_t* session)
     }
 
     wtf_session* sess = (wtf_session*)session;
-    if (sess->destroyed || !sess->connection || sess->connection->destroyed) {
-        return WTF_ERROR_INVALID_STATE;
-    }
+    wtf_session_callback_t callback = NULL;
+    void* user_context = NULL;
 
-    if (sess->state != WTF_SESSION_CONNECTED) {
+    mtx_lock(&sess->streams_mutex);
+    if (!wtf_session_is_live(sess) || !wtf_connection_is_live(sess->connection)
+        || sess->state != WTF_SESSION_CONNECTED) {
+        mtx_unlock(&sess->streams_mutex);
         return WTF_ERROR_INVALID_STATE;
     }
+    sess->state = WTF_SESSION_DRAINING;
+    callback = sess->callback;
+    user_context = sess->user_context;
+    uint64_t session_id = sess->id;
+    mtx_unlock(&sess->streams_mutex);
 
     WTF_LOG_INFO(sess->connection->context, "session", "Draining session %llu",
-                 (unsigned long long)sess->id);
+                 (unsigned long long)session_id);
 
-    sess->state = WTF_SESSION_DRAINING;
-
-    if (sess->callback) {
+    if (callback) {
         wtf_session_event_t event = {.type = WTF_SESSION_EVENT_DRAINING,
                                      .session = session,
-                                     .user_context = sess->user_context};
-        sess->callback(&event);
+                                     .user_context = user_context};
+        callback(&event);
     }
 
     return wtf_session_send_capsule(sess, WTF_CAPSULE_DRAIN_WEBTRANSPORT_SESSION, NULL, 0);
@@ -1140,7 +1403,7 @@ wtf_stream_t* wtf_session_find_stream_by_id(wtf_session_t* session, uint64_t str
         return NULL;
 
     wtf_session* sess = (wtf_session*)session;
-    if (sess->destroyed) {
+    if (!wtf_session_is_live(sess)) {
         return NULL;
     }
 
@@ -1150,11 +1413,13 @@ wtf_stream_t* wtf_session_find_stream_by_id(wtf_session_t* session, uint64_t str
     wtf_stream* stream = NULL;
     if (!stream_map_is_end(itr)) {
         stream = itr.data->val;
-        if (stream->destroyed) {
+        mtx_lock(&stream->mutex);
+        if (stream->state == WTF_INTERNAL_STREAM_STATE_DESTROYED) {
             stream = NULL;
         } else {
             wtf_stream_add_ref(stream);
         }
+        mtx_unlock(&itr.data->val->mutex);
     }
 
     mtx_unlock(&sess->streams_mutex);
@@ -1169,7 +1434,7 @@ wtf_result_t wtf_session_get_peer_address(wtf_session_t* session, void* address_
     }
 
     wtf_session* sess = (wtf_session*)session;
-    if (sess->destroyed || !sess->connection || sess->connection->destroyed) {
+    if (!wtf_session_is_live(sess) || !wtf_connection_is_live(sess->connection)) {
         return WTF_ERROR_INVALID_STATE;
     }
 
@@ -1194,16 +1459,22 @@ uint32_t wtf_session_get_max_datagram_size(wtf_session_t* session)
     }
 
     wtf_session* sess = (wtf_session*)session;
-    if (sess->destroyed || !sess->connection || sess->connection->destroyed) {
+    mtx_lock(&sess->streams_mutex);
+    if (!wtf_session_is_live(sess) || !wtf_connection_is_live(sess->connection)) {
+        mtx_unlock(&sess->streams_mutex);
+        return 0;
+    }
+    uint64_t session_id = sess->id;
+    wtf_connection* conn = sess->connection;
+    mtx_unlock(&sess->streams_mutex);
+
+    size_t header_size = wtf_varint_size(session_id / 4);
+    if (atomic_load_explicit(&conn->datagram_send_state, memory_order_acquire)
+        != WTF_DATAGRAM_AVAILABLE) {
         return 0;
     }
 
-    size_t header_size = wtf_varint_size(sess->id / 4);
-    if (!atomic_load_explicit(&sess->connection->datagram_send_enabled, memory_order_acquire)) {
-        return 0;
-    }
-
-    uint32_t max_datagram_size = atomic_load_explicit(&sess->connection->max_datagram_size,
+    uint32_t max_datagram_size = atomic_load_explicit(&conn->max_datagram_size,
                                                       memory_order_acquire);
     if (max_datagram_size <= header_size) {
         return 0;
@@ -1220,11 +1491,12 @@ void wtf_session_set_callback(wtf_session_t* session, wtf_session_callback_t cal
     }
 
     wtf_session* sess = (wtf_session*)session;
-    if (sess->destroyed) {
-        return;
+    mtx_lock(&sess->streams_mutex);
+    if (wtf_session_is_live(sess)) {
+        sess->callback = callback;
+        sess->user_context = user_context;
     }
-    sess->callback = callback;
-    sess->user_context = user_context;
+    mtx_unlock(&sess->streams_mutex);
 }
 
 void wtf_session_set_context(wtf_session_t* session, void* user_context)
@@ -1233,10 +1505,11 @@ void wtf_session_set_context(wtf_session_t* session, void* user_context)
         return;
     }
     wtf_session* sess = (wtf_session*)session;
-    if (sess->destroyed) {
-        return;
+    mtx_lock(&sess->streams_mutex);
+    if (wtf_session_is_live(sess)) {
+        sess->user_context = user_context;
     }
-    sess->user_context = user_context;
+    mtx_unlock(&sess->streams_mutex);
 }
 
 void* wtf_session_get_context(wtf_session_t* session)
@@ -1245,10 +1518,13 @@ void* wtf_session_get_context(wtf_session_t* session)
         return NULL;
     }
     wtf_session* sess = (wtf_session*)session;
-    if (sess->destroyed) {
-        return NULL;
+    void* user_context = NULL;
+    mtx_lock(&sess->streams_mutex);
+    if (wtf_session_is_live(sess)) {
+        user_context = sess->user_context;
     }
-    return sess->user_context;
+    mtx_unlock(&sess->streams_mutex);
+    return user_context;
 }
 
 wtf_session_state_t wtf_session_get_state(wtf_session_t* session)
@@ -1256,8 +1532,8 @@ wtf_session_state_t wtf_session_get_state(wtf_session_t* session)
     if (!session)
         return WTF_SESSION_CLOSED;
     wtf_session* sess = (wtf_session*)session;
-    if (sess->destroyed) {
-        return WTF_SESSION_CLOSED;
-    }
-    return sess->state;
+    mtx_lock(&sess->streams_mutex);
+    wtf_session_state_t state = wtf_session_is_live(sess) ? sess->state : WTF_SESSION_CLOSED;
+    mtx_unlock(&sess->streams_mutex);
+    return state;
 }

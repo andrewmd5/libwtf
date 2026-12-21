@@ -178,6 +178,11 @@ static inline void wtf_stat_key_free(const char* key)
 #include "verstable.h"
 
 typedef enum {
+    WTF_LIFECYCLE_LIVE = 0,
+    WTF_LIFECYCLE_DISPOSED
+} wtf_object_lifecycle_t;
+
+typedef enum {
     WTF_CONNECTION_STATE_HANDSHAKING,
     WTF_CONNECTION_STATE_READY,
     WTF_CONNECTION_STATE_CLOSING,
@@ -185,28 +190,156 @@ typedef enum {
 } wtf_connection_state_t;
 
 typedef enum {
+    WTF_TRANSPORT_OPEN = 0,
+    WTF_TRANSPORT_CLOSING,
+    WTF_TRANSPORT_CLOSED
+} wtf_transport_state_t;
+
+typedef enum {
+    WTF_HTTP3_STATUS_OK = 0,
+    WTF_HTTP3_STATUS_FAILED
+} wtf_http3_status_t;
+
+typedef enum {
+    WTF_DATAGRAM_UNAVAILABLE = 0,
+    WTF_DATAGRAM_AVAILABLE
+} wtf_datagram_availability_t;
+
+typedef enum {
+    WTF_FLOW_CONTROL_DISABLED = 0,
+    WTF_FLOW_CONTROL_ENABLED
+} wtf_webtransport_flow_control_t;
+
+typedef enum {
+    WTF_RELIABLE_RESET_UNNEGOTIATED = 0,
+    WTF_RELIABLE_RESET_UNSUPPORTED,
+    WTF_RELIABLE_RESET_NEGOTIATED
+} wtf_reliable_reset_state_t;
+
+typedef enum {
     WTF_INTERNAL_STREAM_STATE_IDLE,
     WTF_INTERNAL_STREAM_STATE_OPEN,
     WTF_INTERNAL_STREAM_STATE_HALF_CLOSED_LOCAL,
     WTF_INTERNAL_STREAM_STATE_HALF_CLOSED_REMOTE,
     WTF_INTERNAL_STREAM_STATE_CLOSED,
-    WTF_INTERNAL_STREAM_STATE_RESET
+    WTF_INTERNAL_STREAM_STATE_RESET,
+    WTF_INTERNAL_STREAM_STATE_DESTROYED
 } wtf_internal_stream_state_t;
 
 typedef enum {
-    WTF_HTTP3_STREAM_FLAG_NONE = 0,
-    WTF_HTTP3_STREAM_FLAG_CLIENT_CONNECT = 1u << 0,
-    WTF_HTTP3_STREAM_FLAG_CLIENT_CONNECT_SENT = 1u << 1,
-    WTF_HTTP3_STREAM_FLAG_BIDI_HTTP3 = 1u << 2,
-    // Set after request HEADERS on the server or a successful final response on the client.
-    WTF_HTTP3_STREAM_FLAG_CONNECT_HEADERS_COMPLETE = 1u << 3
-} wtf_http3_stream_flags_t;
+    WTF_STREAM_RECEIVE_ENABLED = 0,
+    WTF_STREAM_RECEIVE_PAUSED
+} wtf_stream_receive_state_t;
 
 typedef enum {
-    WTF_CLIENT_FLAG_NONE = 0,
-    WTF_CLIENT_FLAG_TRANSPORT_STARTED = 1u << 0,
-    WTF_CLIENT_FLAG_TRANSPORT_READY = 1u << 1
-} wtf_client_flags_t;
+    WTF_STREAM_REG_NONE = 0,
+    WTF_STREAM_REG_PENDING,
+    WTF_STREAM_REG_PENDING_FLOW_CONTROL,
+    WTF_STREAM_REG_ACTIVE
+} wtf_stream_registration_t;
+
+typedef enum {
+    WTF_HTTP3_STREAM_MODE_UNDECIDED = 0,
+    WTF_HTTP3_STREAM_MODE_HTTP3,
+    WTF_HTTP3_STREAM_MODE_CONNECT_HEADERS_DONE,
+    WTF_HTTP3_STREAM_MODE_CLIENT_CONNECT,
+    WTF_HTTP3_STREAM_MODE_CLIENT_CONNECT_SENT,
+    WTF_HTTP3_STREAM_MODE_CLIENT_CONNECT_ESTABLISHED,
+    WTF_HTTP3_STREAM_MODE_WEBTRANSPORT_PENDING,
+    WTF_HTTP3_STREAM_MODE_WEBTRANSPORT_TRANSFERRED
+} wtf_http3_stream_mode_t;
+
+typedef enum {
+    WTF_CAPSULE_STATE_HEADER = 0,
+    WTF_CAPSULE_STATE_PAYLOAD
+} wtf_capsule_parse_state_t;
+
+typedef enum {
+    WTF_DRAFT02_DATAGRAMS_UNREGISTERED = 0,
+    WTF_DRAFT02_DATAGRAMS_REGISTERED
+} wtf_draft02_datagram_state_t;
+
+typedef enum {
+    WTF_SESSION_MEMBERSHIP_ACTIVE = 0,
+    WTF_SESSION_MEMBERSHIP_CLIENT_STARTED,
+    WTF_SESSION_MEMBERSHIP_RETIRED
+} wtf_session_membership_t;
+
+typedef enum {
+    WTF_CLIENT_TRANSPORT_IDLE = 0,
+    WTF_CLIENT_TRANSPORT_STARTED,
+    WTF_CLIENT_TRANSPORT_READY
+} wtf_client_transport_state_t;
+
+typedef enum {
+    WTF_CERT_PIN_NONE = 0,
+    WTF_CERT_PIN_CONFIGURED
+} wtf_cert_pin_state_t;
+
+typedef enum {
+    WTF_QPACK_ENCODER_PREINIT = 0,
+    WTF_QPACK_ENCODER_READY
+} wtf_qpack_encoder_state_t;
+
+typedef enum {
+    WTF_HEADER_DECODE_REQUEST = 0,
+    WTF_HEADER_DECODE_RESPONSE
+} wtf_header_decode_kind_t;
+
+typedef enum {
+    WTF_HEADER_BLOCK_OK = 0,
+    WTF_HEADER_BLOCK_MALFORMED
+} wtf_header_block_status_t;
+
+typedef enum {
+    WTF_HEADER_SEEN_NONE = 0,
+    WTF_HEADER_SEEN_METHOD = 1u << 0,
+    WTF_HEADER_SEEN_PROTOCOL = 1u << 1,
+    WTF_HEADER_SEEN_SCHEME = 1u << 2,
+    WTF_HEADER_SEEN_AUTHORITY = 1u << 3,
+    WTF_HEADER_SEEN_PATH = 1u << 4,
+    WTF_HEADER_SEEN_STATUS = 1u << 5,
+    WTF_HEADER_SEEN_REGULAR = 1u << 6
+} wtf_header_seen_flags_t;
+
+typedef enum {
+    WTF_HEADERS_INVALID = 0,
+    WTF_HEADERS_VALID
+} wtf_header_validity_t;
+
+typedef enum {
+    WTF_REQUEST_HANDLE_PENDING = 0,
+    WTF_REQUEST_HANDLE_COMPLETED
+} wtf_request_handle_state_t;
+
+typedef enum {
+    WTF_SETTINGS_PENDING = 0,
+    WTF_SETTINGS_EXCHANGED
+} wtf_settings_exchange_state_t;
+
+typedef enum {
+    WTF_CAP_NONE = 0,
+    WTF_CAP_CONNECT_PROTOCOL = 1u << 0,
+    WTF_CAP_H3_DATAGRAM_RFC = 1u << 1,
+    WTF_CAP_H3_DATAGRAM_DRAFT04 = 1u << 2,
+    WTF_CAP_WT_DRAFT02 = 1u << 3,
+    WTF_CAP_WT_DRAFT07 = 1u << 4,
+    WTF_CAP_WT_DRAFT15 = 1u << 5
+} wtf_settings_capability_flags_t;
+
+#define WTF_CAP_H3_DATAGRAM_ANY (WTF_CAP_H3_DATAGRAM_RFC | WTF_CAP_H3_DATAGRAM_DRAFT04)
+#define WTF_CAP_WT_ANY (WTF_CAP_WT_DRAFT02 | WTF_CAP_WT_DRAFT07 | WTF_CAP_WT_DRAFT15)
+
+typedef enum {
+    WTF_SEND_ORIGIN_APP = 0,
+    WTF_SEND_ORIGIN_INTERNAL
+} wtf_send_origin_t;
+
+typedef enum {
+    WTF_SEND_FLAG_NONE = 0,
+    WTF_SEND_FLAG_OWNS_DATA = 1u << 0,
+    WTF_SEND_FLAG_OWNS_SESSION_REF = 1u << 1
+} wtf_send_context_flags_t;
 
 typedef enum {
     WTF_ENDPOINT_SERVER,
@@ -228,7 +361,7 @@ typedef struct wtf_qpack_context {
     uint32_t max_blocked_streams;
     uint32_t peer_max_table_capacity;
     uint64_t peer_blocked_streams;
-    bool initialized;
+    wtf_qpack_encoder_state_t encoder_state;
     uint8_t tsu_buf[4096];
     size_t tsu_buf_sz;
     mtx_t mutex;
@@ -238,16 +371,9 @@ typedef struct wtf_header_decode_context {
     wtf_connect_request* request;
     wtf_connect_response* response;
     wtf_connection* connection;
-    bool decode_response;
-    bool headers_complete;
-    bool seen_regular_header;
-    bool malformed_header_block;
-    bool seen_method;
-    bool seen_protocol;
-    bool seen_scheme;
-    bool seen_authority;
-    bool seen_path;
-    bool seen_status;
+    wtf_header_decode_kind_t kind;
+    wtf_header_block_status_t status;
+    uint32_t seen_headers;
     char decode_buffer[4096];
     struct lsxpack_header current_header;
     size_t header_count;
@@ -261,17 +387,14 @@ typedef struct wtf_settings {
     uint64_t wt_initial_max_data;
     uint64_t wt_initial_max_streams_bidi;
     uint64_t wt_initial_max_streams_uni;
-    bool h3_datagram_enabled;
-    bool h3_datagram_rfc_enabled;
-    bool h3_datagram_draft04_enabled;
-    bool enable_connect_protocol;
-    bool enable_webtransport;
-    bool enable_webtransport_draft02;
-    bool enable_webtransport_draft07;
-    bool enable_webtransport_draft15;
-    bool settings_sent;
-    bool settings_received;
+    uint32_t capabilities;
+    wtf_settings_exchange_state_t state;
 } wtf_settings;
+
+static inline bool wtf_settings_has_capability(const wtf_settings* settings, uint32_t capability)
+{
+    return settings && (settings->capabilities & capability) != 0;
+}
 
 typedef struct wtf_connect_request {
     char* method;
@@ -283,7 +406,7 @@ typedef struct wtf_connect_request {
     wtf_http_header_t* headers;
     size_t header_count;
     size_t header_capacity;
-    bool valid;
+    wtf_header_validity_t validity;
 } wtf_connect_request;
 
 typedef struct wtf_connect_response {
@@ -292,12 +415,12 @@ typedef struct wtf_connect_response {
     wtf_http_header_t* headers;
     size_t header_count;
     size_t header_capacity;
-    bool valid;
+    wtf_header_validity_t validity;
 } wtf_connect_response;
 
 typedef struct wtf_connection_request_handle {
     atomic_uint ref_count;
-    bool completed;
+    wtf_request_handle_state_t state;
     wtf_http3_stream* stream;
     wtf_connection_response_t response;
     mtx_t mutex;
@@ -305,76 +428,79 @@ typedef struct wtf_connection_request_handle {
 
 typedef struct wtf_stream {
     atomic_uint ref_count;
-    bool destroyed;
     HQUIC quic_stream;
     uint64_t stream_id;
     wtf_session* session;
     wtf_stream_type_t type;
     wtf_internal_stream_state_t state;
+    wtf_stream_receive_state_t receive_state;
+    wtf_stream_registration_t registration;
 
     wtf_stream_callback_t callback;
     void* user_context;
     uint16_t priority;
-    bool receive_enabled;
-    bool peer_closed_notified;
+
+    struct wtf_stream* pending_prev;
+    struct wtf_stream* pending_next;
+
+    size_t transport_users;
+    HQUIC deferred_handle_close;
+    QUIC_STREAM_CLOSE_FN deferred_close_fn;
 
     mtx_t mutex;
 } wtf_stream;
 
 typedef struct wtf_http3_stream {
     atomic_uint ref_count;
-    bool destroyed;
     uint64_t id;
     HQUIC quic_stream;
     wtf_connection* connection;
     uint64_t type;
     wtf_internal_stream_state_t state;
+    wtf_http3_stream_mode_t mode;
 
     uint8_t* buffered_data;
     size_t buffered_data_length;
     size_t buffered_data_capacity;
-    bool frame_header_complete;
-
-    uint8_t* header_buffer;
-    size_t header_buffer_size;
-    size_t header_buffer_used;
 
     wtf_session* webtransport_session;
-    bool is_webtransport;
-    bool callback_transferred;
-    wtf_http3_stream_flags_t flags;
 
     uint8_t* pending_connect_header_block;
     size_t pending_connect_header_length;
-    bool has_pending_connect_header_block;
-    bool draft02_datagrams_registered; // Protected by the connection's sessions mutex.
+    wtf_draft02_datagram_state_t draft02_datagrams; // Protected by connection's sessions mutex.
     struct wtf_http3_stream* next_client_pending_connect;
 
     uint64_t capsule_type;
     uint64_t capsule_length;
     uint64_t capsule_bytes_read;
-    bool capsule_header_complete;
+    wtf_capsule_parse_state_t capsule_state;
     uint8_t capsule_header[2 * sizeof(uint64_t)];
     size_t capsule_header_length;
     uint8_t* capsule_buffer;
     uint8_t capsule_inline[WTF_INLINE_CAPSULE_STORAGE];
+
+    size_t transport_users;
+    HQUIC deferred_handle_close;
+    QUIC_STREAM_CLOSE_FN deferred_close_fn;
+    mtx_t mutex;
 } wtf_http3_stream;
 
 typedef struct wtf_session {
     atomic_uint ref_count;
-    atomic_bool draft02_datagrams_registered;
-    bool destroyed;
+    atomic_int lifecycle;
+    atomic_int draft02_datagrams;
     wtf_connection* connection;
     wtf_http3_stream* connect_stream;
     wtf_session_state_t state;
+    wtf_session_membership_t membership;
     uint64_t id;
-    bool retired;
-    bool client_connect_started;
 
     wtf_session_callback_t callback;
     void* user_context;
 
     stream_map streams;
+    wtf_stream* pending_streams_head;
+    wtf_stream* pending_streams_tail;
     uint32_t max_streams;
     uint32_t pending_stream_count;
     uint64_t local_max_streams_bidi;
@@ -398,36 +524,35 @@ typedef struct wtf_session {
 
 typedef struct wtf_connection {
     atomic_uint ref_count;
-    bool destroyed;
+    atomic_int lifecycle;
     uint64_t id;
     HQUIC quic_connection;
     mtx_t transport_mutex;
     cnd_t transport_idle;
     size_t transport_readers;
-    bool transport_closing;
+    wtf_transport_state_t transport_state;
     HQUIC deferred_transport_close;
     wtf_context* context;
     wtf_endpoint_role_t role;
     wtf_server* server;
     wtf_client* client;
     wtf_connection_state_t state;
-    atomic_bool datagram_send_enabled;
+    atomic_int datagram_send_state;
     atomic_uint max_datagram_size;
 
     wtf_settings local_settings;
     wtf_settings peer_settings;
     wtf_webtransport_draft_t requested_webtransport_draft;
     wtf_webtransport_draft_t selected_webtransport_draft;
-    bool webtransport_flow_control_enabled;
-    bool reliable_reset_negotiation_complete;
-    bool reliable_reset_negotiated;
+    wtf_webtransport_flow_control_t flow_control;
+    wtf_reliable_reset_state_t reliable_reset;
     uint32_t pending_connect_count;
 
     wtf_http3_stream* control_stream;
     wtf_http3_stream* qpack_encoder_stream;
     wtf_http3_stream* qpack_decoder_stream;
     uint8_t peer_critical_stream_types; // Retained for the lifetime of the connection.
-    bool http3_failed;
+    atomic_int http3_status;
     http3_stream_map streams;
     mtx_t streams_mutex;
 
@@ -458,7 +583,6 @@ typedef struct wtf_server {
     connection_map connections;
     mtx_t connections_mutex;
     cnd_t connections_drained;
-    bool destroying;
 
     mtx_t mutex;
 } wtf_server;
@@ -471,7 +595,7 @@ typedef struct wtf_client {
     char* authority;
     char* path;
     uint16_t port;
-    bool pinned_server_certificate_present;
+    wtf_cert_pin_state_t pinned_server_certificate_state;
     uint8_t pinned_server_certificate_sha256[32];
 
     HQUIC configuration;
@@ -484,7 +608,7 @@ typedef struct wtf_client {
     uint32_t opened_session_count;
     uint32_t started_session_count;
 
-    wtf_client_flags_t flags;
+    wtf_client_transport_state_t transport_state;
 
     mtx_t mutex;
     cnd_t connected;
@@ -501,7 +625,7 @@ typedef struct wtf_context {
 
     wtf_log_callback_t log_callback;
     void* log_user_context;
-    wtf_log_level_t log_level;
+    atomic_int log_level;
 
     mtx_t mutex;
 } wtf_context;
@@ -512,10 +636,8 @@ typedef struct {
     uint32_t count;
     wtf_session* session;
     uint64_t flow_control_length;
-    bool internal_send;
-    bool owns_buffer_data;
-    bool buffers_inline;
-    bool owns_session_ref;
+    wtf_send_origin_t origin;
+    uint32_t flags;
     uint32_t app_buffer_offset;
     void* operation_context;
     wtf_buffer_t inline_buffers[WTF_INLINE_SEND_BUFFERS];

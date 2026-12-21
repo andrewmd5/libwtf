@@ -73,19 +73,19 @@ static bool wtf_connect_request_add_header(wtf_connect_request* request, const c
                                            size_t name_len, const char* value, size_t value_len,
                                            wtf_context* log_ctx);
 
-static bool update_pseudo_field(wtf_header_decode_context* ctx, char** field, bool* seen,
+static bool update_pseudo_field(wtf_header_decode_context* ctx, char** field, uint32_t seen_flag,
                                 const char* field_name, const char* value, size_t value_len,
                                 wtf_context* log_ctx)
 {
-    if (*seen) {
+    if ((ctx->seen_headers & seen_flag) != 0) {
         if (log_ctx) {
             WTF_LOG_ERROR(log_ctx, "qpack", "Duplicate pseudo-header: %s", field_name);
         }
-        ctx->malformed_header_block = true;
+        ctx->status = WTF_HEADER_BLOCK_MALFORMED;
         return false;
     }
 
-    *seen = true;
+    ctx->seen_headers |= seen_flag;
     return update_request_field(field, value, value_len);
 }
 
@@ -96,38 +96,38 @@ static bool process_pseudo_header(wtf_header_decode_context* ctx, const char* na
     wtf_connect_request* request = ctx->request;
 
     if (name_len == 7 && strncmp(name, ":method", 7) == 0) {
-        return update_pseudo_field(ctx, &request->method, &ctx->seen_method, ":method", value,
+        return update_pseudo_field(ctx, &request->method, WTF_HEADER_SEEN_METHOD, ":method", value,
                                    value_len, log_ctx);
     } else if (name_len == 7 && strncmp(name, ":scheme", 7) == 0) {
-        return update_pseudo_field(ctx, &request->scheme, &ctx->seen_scheme, ":scheme", value,
+        return update_pseudo_field(ctx, &request->scheme, WTF_HEADER_SEEN_SCHEME, ":scheme", value,
                                    value_len, log_ctx);
     } else if (name_len == 10 && strncmp(name, ":authority", 10) == 0) {
-        return update_pseudo_field(ctx, &request->authority, &ctx->seen_authority, ":authority",
-                                   value, value_len, log_ctx);
+        return update_pseudo_field(ctx, &request->authority, WTF_HEADER_SEEN_AUTHORITY,
+                                   ":authority", value, value_len, log_ctx);
     } else if (name_len == 5 && strncmp(name, ":path", 5) == 0) {
-        return update_pseudo_field(ctx, &request->path, &ctx->seen_path, ":path", value,
+        return update_pseudo_field(ctx, &request->path, WTF_HEADER_SEEN_PATH, ":path", value,
                                    value_len, log_ctx);
     } else if (name_len == 9 && strncmp(name, ":protocol", 9) == 0) {
-        return update_pseudo_field(ctx, &request->protocol, &ctx->seen_protocol, ":protocol",
+        return update_pseudo_field(ctx, &request->protocol, WTF_HEADER_SEEN_PROTOCOL, ":protocol",
                                    value, value_len, log_ctx);
     }
 
     if (log_ctx) {
         WTF_LOG_ERROR(log_ctx, "qpack", "Unknown pseudo-header: %.*s", (int)name_len, name);
     }
-    ctx->malformed_header_block = true;
+    ctx->status = WTF_HEADER_BLOCK_MALFORMED;
     return false;
 }
 
 static bool validate_no_late_pseudo_header(wtf_header_decode_context* ctx, const char* name,
                                            size_t name_len, wtf_context* log_ctx)
 {
-    if (ctx->seen_regular_header) {
+    if ((ctx->seen_headers & WTF_HEADER_SEEN_REGULAR) != 0) {
         if (log_ctx) {
             WTF_LOG_ERROR(log_ctx, "qpack", "Pseudo-header after regular header: %.*s",
                           (int)name_len, name);
         }
-        ctx->malformed_header_block = true;
+        ctx->status = WTF_HEADER_BLOCK_MALFORMED;
         return false;
     }
     return true;
@@ -161,11 +161,11 @@ static bool process_regular_header(wtf_header_decode_context* ctx, const char* n
     wtf_connect_request* request = ctx->request;
 
     if (!validate_regular_header_name(name, name_len, log_ctx)) {
-        ctx->malformed_header_block = true;
+        ctx->status = WTF_HEADER_BLOCK_MALFORMED;
         return false;
     }
 
-    ctx->seen_regular_header = true;
+    ctx->seen_headers |= WTF_HEADER_SEEN_REGULAR;
 
     if (!wtf_connect_request_add_header(request, name, name_len, value, value_len, log_ctx)) {
         return false;
@@ -176,7 +176,7 @@ static bool process_regular_header(wtf_header_decode_context* ctx, const char* n
             if (log_ctx) {
                 WTF_LOG_ERROR(log_ctx, "qpack", "Duplicate origin header");
             }
-            ctx->malformed_header_block = true;
+            ctx->status = WTF_HEADER_BLOCK_MALFORMED;
             return false;
         }
         return update_request_field(&request->origin, value, value_len);
@@ -351,19 +351,19 @@ static bool process_response_header(wtf_header_decode_context* ctx, const char* 
         }
 
         if (name_len == 7 && strncmp(name, ":status", 7) == 0) {
-            if (ctx->seen_status) {
+            if ((ctx->seen_headers & WTF_HEADER_SEEN_STATUS) != 0) {
                 if (log_ctx) {
                     WTF_LOG_ERROR(log_ctx, "qpack", "Duplicate pseudo-header: :status");
                 }
-                ctx->malformed_header_block = true;
+                ctx->status = WTF_HEADER_BLOCK_MALFORMED;
                 return false;
             }
-            ctx->seen_status = true;
+            ctx->seen_headers |= WTF_HEADER_SEEN_STATUS;
             if (!parse_status_code(value, value_len, &response->status_code)) {
                 if (log_ctx) {
                     WTF_LOG_ERROR(log_ctx, "qpack", "Invalid :status value");
                 }
-                ctx->malformed_header_block = true;
+                ctx->status = WTF_HEADER_BLOCK_MALFORMED;
                 return false;
             }
             return true;
@@ -373,16 +373,16 @@ static bool process_response_header(wtf_header_decode_context* ctx, const char* 
             WTF_LOG_ERROR(log_ctx, "qpack", "Unknown response pseudo-header: %.*s",
                           (int)name_len, name);
         }
-        ctx->malformed_header_block = true;
+        ctx->status = WTF_HEADER_BLOCK_MALFORMED;
         return false;
     }
 
     if (!validate_regular_header_name(name, name_len, log_ctx)) {
-        ctx->malformed_header_block = true;
+        ctx->status = WTF_HEADER_BLOCK_MALFORMED;
         return false;
     }
 
-    ctx->seen_regular_header = true;
+    ctx->seen_headers |= WTF_HEADER_SEEN_REGULAR;
 
     if (!wtf_connect_response_add_header(response, name, name_len, value, value_len, log_ctx)) {
         return false;
@@ -393,7 +393,7 @@ static bool process_response_header(wtf_header_decode_context* ctx, const char* 
             if (log_ctx) {
                 WTF_LOG_ERROR(log_ctx, "qpack", "Duplicate draft response header");
             }
-            ctx->malformed_header_block = true;
+            ctx->status = WTF_HEADER_BLOCK_MALFORMED;
             return false;
         }
         response->draft_header = wtf_strndup(value, value_len);
@@ -411,7 +411,7 @@ static int wtf_qpack_process_header(void* context, struct lsxpack_header* header
         return -1;
     }
 
-    if (ctx->decode_response) {
+    if (ctx->kind == WTF_HEADER_DECODE_RESPONSE) {
         if (!ctx->response) {
             return -1;
         }
@@ -446,7 +446,7 @@ static int wtf_qpack_process_header(void* context, struct lsxpack_header* header
                       (int)value_len, value);
     }
 
-    bool success = ctx->decode_response
+    bool success = ctx->kind == WTF_HEADER_DECODE_RESPONSE
         ? process_response_header(ctx, name, name_len, value, value_len, log_ctx)
         : process_header_name(ctx, name, name_len, value, value_len, log_ctx);
     if (!success) {
@@ -475,7 +475,7 @@ bool wtf_qpack_preinit(wtf_qpack_context* qpack, uint32_t max_table_capacity,
     qpack->max_blocked_streams = max_blocked_streams;
     qpack->peer_max_table_capacity = 0;
     qpack->peer_blocked_streams = 0;
-    qpack->initialized = false;
+    qpack->encoder_state = WTF_QPACK_ENCODER_PREINIT;
     qpack->tsu_buf_sz = sizeof(qpack->tsu_buf);
     lsqpack_enc_preinit(&qpack->encoder, NULL);
     lsqpack_dec_init(&qpack->decoder, NULL, max_table_capacity, max_blocked_streams,
@@ -490,9 +490,9 @@ void wtf_qpack_cleanup(wtf_qpack_context* qpack)
 
     mtx_lock(&qpack->mutex);
 
-    if (qpack->initialized) {
+    if (qpack->encoder_state == WTF_QPACK_ENCODER_READY) {
         lsqpack_enc_cleanup(&qpack->encoder);
-        qpack->initialized = false;
+        qpack->encoder_state = WTF_QPACK_ENCODER_PREINIT;
     }
     lsqpack_dec_cleanup(&qpack->decoder);
 
@@ -510,7 +510,7 @@ bool wtf_qpack_init_encoder(wtf_context* ctx, wtf_qpack_context* qpack)
 
     mtx_lock(&qpack->mutex);
 
-    if (qpack->initialized) {
+    if (qpack->encoder_state == WTF_QPACK_ENCODER_READY) {
         WTF_LOG_ERROR(ctx, "qpack", "QPACK encoder already initialized");
         goto cleanup_unlock;
     }
@@ -529,7 +529,7 @@ bool wtf_qpack_init_encoder(wtf_context* ctx, wtf_qpack_context* qpack)
         goto cleanup_unlock;
     }
 
-    qpack->initialized = true;
+    qpack->encoder_state = WTF_QPACK_ENCODER_READY;
     success = true;
 
 cleanup_unlock:
@@ -641,19 +641,19 @@ wtf_result_t wtf_qpack_parse_connect_headers(wtf_context* ctx, wtf_http3_stream*
 
     // Initialize request structure
     memset(request, 0, sizeof(*request));
-    request->valid = false;
+    request->validity = WTF_HEADERS_INVALID;
 
     // Setup decode context
     wtf_header_decode_context decode_ctx = {0};
     decode_ctx.request = request;
     decode_ctx.connection = conn;
-    decode_ctx.headers_complete = false;
+    decode_ctx.kind = WTF_HEADER_DECODE_REQUEST;
     decode_ctx.header_count = 0;
 
     // Lock the QPACK context for thread safety
     mtx_lock(&conn->qpack.mutex);
 
-    if (!conn->qpack.initialized) {
+    if (conn->qpack.encoder_state != WTF_QPACK_ENCODER_READY) {
         mtx_unlock(&conn->qpack.mutex);
         WTF_LOG_ERROR(ctx, "qpack", "QPACK not initialized");
         return WTF_ERROR_INVALID_STATE;
@@ -677,13 +677,13 @@ wtf_result_t wtf_qpack_parse_connect_headers(wtf_context* ctx, wtf_http3_stream*
             WTF_LOG_DEBUG(ctx, "qpack", "Headers decoded successfully, %zu headers processed",
                           decode_ctx.header_count);
 
-            if (decode_ctx.malformed_header_block) {
+            if (decode_ctx.status == WTF_HEADER_BLOCK_MALFORMED) {
                 WTF_LOG_ERROR(ctx, "qpack", "Malformed CONNECT header block");
                 result = WTF_ERROR_PROTOCOL_VIOLATION;
             } else if (!validate_required_connect_headers(ctx, request)) {
                 result = WTF_ERROR_PROTOCOL_VIOLATION;
             } else {
-                request->valid = true;
+                request->validity = WTF_HEADERS_VALID;
                 WTF_LOG_DEBUG(ctx, "qpack", "CONNECT headers validated successfully");
                 WTF_LOG_TRACE(ctx, "qpack",
                               "CONNECT request - method:%s, protocol:%s, scheme:%s, authority:%s",
@@ -731,16 +731,16 @@ wtf_result_t wtf_qpack_parse_response_headers(wtf_context* ctx, wtf_http3_stream
 
     WTF_LOG_DEBUG(ctx, "qpack", "Parsing CONNECT response headers: %zu bytes", data_len);
     memset(response, 0, sizeof(*response));
-    response->valid = false;
+    response->validity = WTF_HEADERS_INVALID;
 
     wtf_header_decode_context decode_ctx = {0};
     decode_ctx.response = response;
     decode_ctx.connection = conn;
-    decode_ctx.decode_response = true;
+    decode_ctx.kind = WTF_HEADER_DECODE_RESPONSE;
 
     mtx_lock(&conn->qpack.mutex);
 
-    if (!conn->qpack.initialized) {
+    if (conn->qpack.encoder_state != WTF_QPACK_ENCODER_READY) {
         mtx_unlock(&conn->qpack.mutex);
         WTF_LOG_ERROR(ctx, "qpack", "QPACK not initialized");
         return WTF_ERROR_INVALID_STATE;
@@ -759,14 +759,14 @@ wtf_result_t wtf_qpack_parse_response_headers(wtf_context* ctx, wtf_http3_stream
 
     switch (decode_result) {
         case LQRHS_DONE:
-            if (decode_ctx.malformed_header_block) {
+            if (decode_ctx.status == WTF_HEADER_BLOCK_MALFORMED) {
                 WTF_LOG_ERROR(ctx, "qpack", "Malformed CONNECT response header block");
                 result = WTF_ERROR_PROTOCOL_VIOLATION;
-            } else if (!decode_ctx.seen_status) {
+            } else if ((decode_ctx.seen_headers & WTF_HEADER_SEEN_STATUS) == 0) {
                 WTF_LOG_ERROR(ctx, "qpack", "Missing :status response header");
                 result = WTF_ERROR_PROTOCOL_VIOLATION;
             } else {
-                response->valid = true;
+                response->validity = WTF_HEADERS_VALID;
                 WTF_LOG_DEBUG(ctx, "qpack", "CONNECT response status: %u",
                               response->status_code);
             }

@@ -13,6 +13,10 @@ void wtf_connection_destroy(wtf_connection* conn);
 void wtf_connection_add_ref(wtf_connection* conn);
 void wtf_connection_release(wtf_connection* conn);
 void wtf_connection_close_transport(wtf_connection* conn, bool shutdown);
+bool wtf_connection_pin_transport(wtf_connection* conn, HQUIC* handle, const QUIC_API_TABLE** api,
+                                  bool* pinned);
+void wtf_connection_unpin_transport(wtf_connection* conn, QUIC_CONNECTION_CLOSE_FN close_fn,
+                                    bool pinned);
 wtf_result_t wtf_connection_get_statistics(wtf_connection* conn, QUIC_STATISTICS_V2* stats,
                                             uint32_t* size);
 wtf_session* wtf_connection_find_session(wtf_connection* conn, uint64_t session_id);

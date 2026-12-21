@@ -13,6 +13,9 @@ wtf_http3_stream* wtf_http3_stream_create(wtf_connection* conn, HQUIC quic_strea
 void wtf_http3_stream_destroy(wtf_http3_stream* stream);
 void wtf_http3_stream_add_ref(wtf_http3_stream* stream);
 void wtf_http3_stream_release(wtf_http3_stream* stream);
+bool wtf_http3_stream_pin_handle(wtf_http3_stream* stream, HQUIC* handle,
+                                 const QUIC_API_TABLE** api);
+void wtf_http3_stream_unpin_handle(wtf_http3_stream* stream);
 
 bool wtf_http3_create_qpack_streams(wtf_connection* conn);
 wtf_result_t wtf_http3_client_open_session(wtf_client* client, wtf_session** session);

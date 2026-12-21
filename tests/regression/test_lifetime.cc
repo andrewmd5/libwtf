@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -14,6 +16,7 @@ extern "C" {
 #include "utils.h"
 #include "varint.h"
 
+wtf_result_t handle_request_stream(wtf_session_t*, const char*);
 void wtf_test_echo_session(wtf_session_t*);
 void wtf_test_echo_stream(wtf_session_t*, wtf_stream_t*);
 wtf_result_t wtf_test_echo_send(wtf_stream_t*, const void*, size_t);
@@ -31,6 +34,8 @@ struct PendingSend {
 std::vector<PendingSend> pending_sends;
 unsigned closed_handles;
 unsigned disconnects;
+unsigned opens;
+std::vector<std::pair<HQUIC, uint64_t>> aborts;
 bool fail_send;
 wtf_session* retained_session;
 
@@ -42,8 +47,9 @@ QUIC_STATUS QUIC_API GetParam(HQUIC, uint32_t, uint32_t*, void*)
 
 void QUIC_API StreamClose(HQUIC) { ++closed_handles; }
 
-QUIC_STATUS QUIC_API StreamShutdown(HQUIC, QUIC_STREAM_SHUTDOWN_FLAGS, QUIC_UINT62)
+QUIC_STATUS QUIC_API StreamShutdown(HQUIC handle, QUIC_STREAM_SHUTDOWN_FLAGS flags, QUIC_UINT62 code)
 {
+    if (flags == QUIC_STREAM_SHUTDOWN_FLAG_ABORT) aborts.emplace_back(handle, code);
     return QUIC_STATUS_SUCCESS;
 }
 
@@ -65,6 +71,7 @@ QUIC_STATUS QUIC_API StreamSend(HQUIC handle, const QUIC_BUFFER*, uint32_t,
 void Disconnected(const wtf_session_event_t* event)
 {
     if (event->type == WTF_SESSION_EVENT_DISCONNECTED) ++disconnects;
+    if (event->type == WTF_SESSION_EVENT_STREAM_OPENED) ++opens;
 }
 
 void RetainOnDisconnect(const wtf_session_event_t* event)
@@ -96,7 +103,8 @@ protected:
         server.context = &context;
         conn = wtf_connection_create(&server, nullptr);
         ASSERT_NE(nullptr, conn);
-        closed_handles = disconnects = 0;
+        closed_handles = disconnects = opens = 0;
+        aborts.clear();
         fail_send = false;
         retained_session = nullptr;
         pending_sends.clear();
@@ -180,7 +188,34 @@ protected:
         }
     }
 
-    void Finish(wtf_http3_stream* stream)
+    wtf_stream* Create(wtf_session* session, wtf_stream_type_t type = WTF_STREAM_BIDIRECTIONAL)
+    {
+        wtf_stream* stream = nullptr;
+        EXPECT_EQ(WTF_SUCCESS, wtf_session_create_stream(session, type, nullptr, nullptr, &stream));
+        if (stream) {
+            children.push_back(stream);
+            wtf_stream_unref(stream); // Leave ownership with the transport.
+        }
+        return stream;
+    }
+
+    static void Start(wtf_stream* stream, uint64_t id, QUIC_STATUS status = QUIC_STATUS_SUCCESS)
+    {
+        QUIC_STREAM_EVENT event = {};
+        event.Type = QUIC_STREAM_EVENT_START_COMPLETE;
+        event.START_COMPLETE.ID = id;
+        event.START_COMPLETE.Status = status;
+        wtf_upgraded_stream_callback(stream->quic_stream, stream, &event);
+    }
+
+    static void Shutdown(wtf_stream* stream)
+    {
+        QUIC_STREAM_EVENT event = {};
+        event.Type = QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE;
+        wtf_upgraded_stream_callback(stream->quic_stream, stream, &event);
+    }
+
+    static void Finish(wtf_http3_stream* stream)
     {
         QUIC_STREAM_EVENT event = {};
         event.Type = QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE;
@@ -382,6 +417,331 @@ TEST_F(LifetimeRegression, FailedStreamCreationReturnsCreditAndParentReference)
     EXPECT_TRUE(pending_sends.empty());
 }
 
+TEST_F(LifetimeRegression, Draft15LocalLimitCountsBothDirectionsAndPendingStarts)
+{
+    auto* session = Session();
+    session->max_streams = 2;
+    conn->flow_control = WTF_FLOW_CONTROL_ENABLED;
+    uint8_t data[8];
+    auto* end = wtf_varint_encode(uint64_t{1} << 60, data);
+    wtf_capsule credit = {WTF_CAPSULE_WT_MAX_STREAMS_BIDI, size_t(end - data), data};
+    ASSERT_TRUE(wtf_session_process_capsule(session, &credit));
+    credit.type = WTF_CAPSULE_WT_MAX_STREAMS_UNI;
+    ASSERT_TRUE(wtf_session_process_capsule(session, &credit));
+
+    auto* bidi = Create(session);
+    auto* uni = Create(session, WTF_STREAM_UNIDIRECTIONAL);
+    ASSERT_NE(nullptr, bidi);
+    ASSERT_NE(nullptr, uni);
+    auto expect_full = [&] {
+        wtf_stream* extra = nullptr;
+        EXPECT_EQ(WTF_ERROR_FLOW_CONTROL, wtf_session_create_stream(session,
+            WTF_STREAM_BIDIRECTIONAL, nullptr, nullptr, &extra));
+        EXPECT_EQ(nullptr, extra);
+        if (extra) {
+            children.push_back(extra);
+            wtf_stream_unref(extra);
+        }
+    };
+    expect_full();
+    Start(bidi, 1);
+    expect_full();
+    Start(uni, 3);
+    expect_full();
+    EXPECT_EQ(2u, pending_sends.size()); // No peer-blocked capsules for a local cap.
+    CompleteSends();
+    Shutdown(bidi);
+    children.erase(children.begin());
+    ASSERT_NE(nullptr, Create(session));
+    EXPECT_EQ(2u, session->outgoing_streams_bidi); // Peer credit is cumulative.
+    EXPECT_EQ(1u, session->outgoing_streams_uni);
+}
+
+TEST_F(LifetimeRegression, StartFailureAndShutdownWithoutStartReturnCreditOnce)
+{
+    auto* session = Session();
+    conn->flow_control = WTF_FLOW_CONTROL_ENABLED;
+    session->remote_max_streams_bidi = 2;
+    auto* first = Create(session);
+    auto* second = Create(session);
+    ASSERT_NE(nullptr, first);
+    ASSERT_NE(nullptr, second);
+    CompleteSends(true);
+    Start(first, 1, QUIC_STATUS_ABORTED);
+    Shutdown(first);
+    children.erase(children.begin());
+    EXPECT_EQ(1u, session->pending_stream_count);
+    EXPECT_EQ(1u, session->outgoing_streams_bidi);
+    Shutdown(second);
+    children.clear();
+    EXPECT_EQ(0u, session->pending_stream_count);
+    EXPECT_EQ(0u, session->outgoing_streams_bidi);
+}
+
+TEST_F(LifetimeRegression, FailedHeaderSendReleasesTransportAndReservation)
+{
+    auto* session = Session();
+    unsigned refs = atomic_load(&session->ref_count);
+    fail_send = true;
+    wtf_stream* stream = nullptr;
+    EXPECT_EQ(WTF_ERROR_OUT_OF_MEMORY, wtf_session_create_stream(session,
+        WTF_STREAM_BIDIRECTIONAL, nullptr, nullptr, &stream));
+    EXPECT_EQ(nullptr, stream);
+    EXPECT_EQ(1u, closed_handles);
+    EXPECT_EQ(0u, session->pending_stream_count);
+    EXPECT_EQ(refs, atomic_load(&session->ref_count));
+}
+
+TEST_F(LifetimeRegression, RetirementAbortsActiveAndPendingStreamsAndIgnoresLateStarts)
+{
+    auto* session = Session();
+    auto* active = Create(session);
+    auto* pending = Create(session);
+    ASSERT_NE(nullptr, active);
+    ASSERT_NE(nullptr, pending);
+    Start(active, 1);
+    ASSERT_EQ(1u, opens);
+    wtf_session_shutdown(session, 0, "test");
+    EXPECT_EQ(1u, disconnects);
+    EXPECT_EQ(0u, session->pending_stream_count);
+    EXPECT_EQ(2u, aborts.size());
+    for (auto& entry : aborts) EXPECT_EQ(WTF_WEBTRANSPORT_SESSION_GONE, entry.second);
+    Start(pending, 5);
+    EXPECT_EQ(1u, opens);
+    EXPECT_EQ(0u, session->pending_stream_count);
+    EXPECT_TRUE(stream_map_is_end(stream_map_get(&session->streams, 5)));
+    EXPECT_EQ(WTF_ERROR_INVALID_STATE, wtf_stream_send_copy(pending, "a", 1, false));
+    EXPECT_EQ(WTF_ERROR_INVALID_STATE, wtf_stream_close(active));
+}
+
+TEST_F(LifetimeRegression, EchoServerReleasesOutgoingStreamExactlyOnce)
+{
+    auto* session = Session();
+    wtf_test_echo_session(session);
+    session->callback = wtf_test_echo_disconnected;
+    ASSERT_EQ(WTF_SUCCESS, handle_request_stream(session, "bidirectional"));
+    ASSERT_EQ(1u, pending_sends.size());
+    auto* stream = reinterpret_cast<wtf_stream*>(pending_sends.front().handle);
+    children.push_back(stream);
+    CompleteSends(true);
+    wtf_stream_ref(stream);
+    wtf_session_shutdown(session, 0, "test");
+    Start(stream, 1);
+    Shutdown(stream);
+    children.clear();
+    EXPECT_EQ(1u, atomic_load(&stream->ref_count));
+    wtf_stream_unref(stream);
+}
+
+TEST_F(LifetimeRegression, RetainedStreamSurvivesConcurrentStartSendAndShutdown)
+{
+    auto* session = Session();
+    auto* stream = Create(session);
+    ASSERT_NE(nullptr, stream);
+    CompleteSends();
+    wtf_stream_ref(stream);
+    std::thread worker([&] { Start(stream, 1); });
+    EXPECT_EQ(WTF_SUCCESS, wtf_stream_send_copy(stream, "hello", 5, true));
+    worker.join();
+    EXPECT_EQ(WTF_STREAM_CLOSING, wtf_stream_get_state(stream));
+    CompleteSends();
+    std::thread closer([&] { Shutdown(stream); });
+    EXPECT_EQ(WTF_ERROR_INVALID_STATE, wtf_stream_close(stream));
+    closer.join();
+    children.clear();
+    EXPECT_EQ(WTF_STREAM_CLOSED, wtf_stream_get_state(stream));
+    EXPECT_EQ(WTF_ERROR_INVALID_STATE, wtf_stream_send_copy(stream, "x", 1, false));
+    wtf_stream_unref(stream);
+}
+
+TEST_F(LifetimeRegression, ShutdownDefersHandleCloseUntilInFlightSendReturns)
+{
+    auto* session = Session();
+    auto* stream = Create(session);
+    ASSERT_NE(nullptr, stream);
+    Start(stream, 1);
+    CompleteSends();
+    wtf_stream_ref(stream);
+    api.StreamSend = [](HQUIC handle, const QUIC_BUFFER*, uint32_t, QUIC_SEND_FLAGS, void*) {
+        auto* target = reinterpret_cast<wtf_stream*>(handle);
+        std::thread worker([&] { Shutdown(target); });
+        worker.join();
+        EXPECT_EQ(0u, closed_handles);
+        return QUIC_STATUS_INVALID_STATE;
+    };
+    EXPECT_NE(WTF_SUCCESS, wtf_stream_send_copy(stream, "a", 1, false));
+    children.clear();
+    EXPECT_EQ(1u, closed_handles);
+    wtf_stream_unref(stream);
+}
+
+TEST_F(LifetimeRegression, GoawayHoldsSessionRefsAcrossDrainCallbacks)
+{
+    auto* first = Session();
+    auto* first_connect = connects.back();
+    auto* second = Session();
+    auto* second_connect = connects.back();
+
+    struct GoawayState {
+        std::vector<wtf_http3_stream*>* connects;
+        wtf_session* first;
+        wtf_http3_stream* first_connect;
+        wtf_session* second;
+        wtf_http3_stream* second_connect;
+        wtf_session* closed_peer;
+        unsigned drained;
+    } state = {&connects, first, first_connect, second, second_connect, nullptr, 0};
+
+    auto on_event = [](const wtf_session_event_t* event) {
+        auto* s = static_cast<GoawayState*>(event->user_context);
+        if (event->type == WTF_SESSION_EVENT_DRAINING) {
+            ++s->drained;
+            if (!s->closed_peer) {
+                bool first_arrived = event->session == s->first;
+                wtf_session* other = first_arrived ? s->second : s->first;
+                wtf_http3_stream* other_connect = first_arrived ? s->second_connect
+                                                                : s->first_connect;
+                s->closed_peer = other;
+                wtf_session_shutdown(other, 0, "closed during goaway");
+                EXPECT_EQ(WTF_SESSION_CLOSED, other->state);
+                Finish(other_connect);
+                auto& list = *s->connects;
+                list.erase(std::remove(list.begin(), list.end(), other_connect), list.end());
+            }
+        }
+    };
+    first->callback = on_event;
+    first->user_context = &state;
+    second->callback = on_event;
+    second->user_context = &state;
+
+    auto* control = Stream(2);
+    Receive(control, {WTF_STREAM_TYPE_CONTROL});
+    conn->peer_settings.state = WTF_SETTINGS_EXCHANGED;
+    Receive(control, {WTF_FRAME_GOAWAY, 1, 0});
+
+    EXPECT_EQ(1u, state.drained);
+    EXPECT_EQ(1u, session_map_size(&conn->sessions));
+    EXPECT_NE(nullptr, state.closed_peer);
+}
+
+TEST_F(LifetimeRegression, ConcurrentSessionCloseAndConnectShutdownRetiresOnceAndDefersClose)
+{
+    auto* session = Session();
+    auto* connect = connects.back();
+    wtf_session_ref(session);
+
+    struct CloseRace {
+        wtf_http3_stream* connect;
+        bool triggered;
+    };
+    static CloseRace* g_race = nullptr;
+    CloseRace race = {connect, false};
+    g_race = &race;
+
+    api.StreamSend = [](HQUIC handle, const QUIC_BUFFER* buffers, uint32_t count,
+                        QUIC_SEND_FLAGS flags, void* context) {
+        if (g_race && !g_race->triggered && handle == g_race->connect->quic_stream) {
+            g_race->triggered = true;
+            std::thread worker([&] { Finish(g_race->connect); });
+            worker.join();
+            EXPECT_EQ(0u, closed_handles);
+        }
+        return StreamSend(handle, buffers, count, flags, context);
+    };
+
+    EXPECT_EQ(WTF_SUCCESS, wtf_session_close(session, 7, "race"));
+    connects.pop_back();
+    g_race = nullptr;
+    EXPECT_EQ(1u, disconnects);
+    EXPECT_EQ(1u, closed_handles);
+    EXPECT_EQ(WTF_SESSION_CLOSED, wtf_session_get_state(session));
+    wtf_session_unref(session);
+}
+
+TEST_F(LifetimeRegression, IncomingStreamAfterSessionCloseIsAbortedWithoutOpening)
+{
+    auto* session = Session();
+    uint64_t session_id = session->id;
+    session->state = WTF_SESSION_CLOSED;
+
+    auto* incoming = Stream(session_id + 4);
+    HQUIC incoming_handle = incoming->quic_stream;
+    EXPECT_FALSE(wtf_connection_associate_stream_with_session(conn, incoming, session));
+    EXPECT_EQ(0u, opens);
+    ASSERT_EQ(1u, aborts.size());
+    EXPECT_EQ(incoming_handle, aborts[0].first);
+    EXPECT_EQ(WTF_WEBTRANSPORT_SESSION_GONE, aborts[0].second);
+    wtf_session_retire(session);
+}
+
+TEST_F(LifetimeRegression, StreamAccessorsSurviveConcurrentShutdown)
+{
+    auto* session = Session();
+    auto* stream = Create(session);
+    ASSERT_NE(nullptr, stream);
+    CompleteSends();
+    wtf_stream_ref(stream);
+    api.SetParam = [](HQUIC, uint32_t, uint32_t, const void*) { return QUIC_STATUS_SUCCESS; };
+    api.StreamReceiveSetEnabled = [](HQUIC, BOOLEAN) { return QUIC_STATUS_SUCCESS; };
+
+    std::thread worker([&] {
+        Start(stream, 1);
+        Shutdown(stream);
+    });
+    for (int i = 0; i < 32; ++i) {
+        uint64_t id = 0;
+        (void)wtf_stream_get_id(stream, &id);
+        wtf_stream_set_context(stream, session);
+        (void)wtf_stream_get_context(stream);
+        (void)wtf_stream_get_state(stream);
+        (void)wtf_stream_set_priority(stream, 100);
+        (void)wtf_stream_set_receive_enabled(stream, (i & 1) == 0);
+    }
+    (void)wtf_stream_abort(stream, 0);
+    worker.join();
+    children.clear();
+    EXPECT_EQ(WTF_STREAM_CLOSED, wtf_stream_get_state(stream));
+    wtf_stream_unref(stream);
+}
+
+#ifdef QUIC_API_ENABLE_PREVIEW_FEATURES
+TEST_F(LifetimeRegression, ReliableOffsetFailureAfterHeaderSendAbortsWithoutPrematureClose)
+{
+    auto* session = Session();
+    conn->reliable_reset = WTF_RELIABLE_RESET_NEGOTIATED;
+    conn->flow_control = WTF_FLOW_CONTROL_ENABLED;
+    session->remote_max_streams_bidi = 2;
+    unsigned refs = atomic_load(&session->ref_count);
+
+    api.SetParam = [](HQUIC, uint32_t param, uint32_t, const void*) -> QUIC_STATUS {
+        if (param == QUIC_PARAM_STREAM_RELIABLE_OFFSET) {
+            return QUIC_STATUS_INVALID_STATE;
+        }
+        return QUIC_STATUS_SUCCESS;
+    };
+
+    wtf_stream* created = nullptr;
+    EXPECT_EQ(WTF_ERROR_INTERNAL, wtf_session_create_stream(
+        session, WTF_STREAM_BIDIRECTIONAL, nullptr, nullptr, &created));
+    EXPECT_EQ(nullptr, created);
+    EXPECT_EQ(0u, session->pending_stream_count);
+    EXPECT_EQ(0u, closed_handles);
+    ASSERT_EQ(1u, aborts.size());
+    EXPECT_EQ(WTF_H3_INTERNAL_ERROR, aborts[0].second);
+    ASSERT_EQ(1u, pending_sends.size());
+
+    auto* orphan = reinterpret_cast<wtf_stream*>(pending_sends.front().handle);
+    CompleteSends(true);
+    Start(orphan, 1);
+    EXPECT_EQ(0u, opens);
+    EXPECT_TRUE(stream_map_is_end(stream_map_get(&session->streams, 1)));
+    Shutdown(orphan);
+    EXPECT_EQ(1u, closed_handles);
+    EXPECT_EQ(refs, atomic_load(&session->ref_count));
+}
+#endif
+
 TEST_F(LifetimeRegression, RepeatedResetBeforeReceiveReleasesConnectionOwner)
 {
     for (unsigned i = 0; i < 10000; ++i) {
@@ -422,7 +782,7 @@ TEST_F(LifetimeRegression, DeferredOwnerCanOutlivePlaceholderShutdown)
     wtf_http3_stream_add_ref(stream);
     Finish(stream);
     EXPECT_EQ(2u, atomic_load(&conn->ref_count));
-    EXPECT_TRUE(stream->destroyed);
+    EXPECT_EQ(WTF_INTERNAL_STREAM_STATE_DESTROYED, stream->state);
     wtf_http3_stream_release(stream);
 }
 
@@ -654,7 +1014,7 @@ TEST_F(CriticalStreamRegression, ControlStreamTypeIsNotParsedAgainAfterAReceiveB
     Receive(stream, {WTF_STREAM_TYPE_CONTROL});
     ASSERT_EQ(WTF_STREAM_TYPE_CONTROL, stream->type);
 
-    conn->peer_settings.settings_received = true;
+    conn->peer_settings.state = WTF_SETTINGS_EXCHANGED;
     Receive(stream, {0x21, 0x00});
     EXPECT_EQ(WTF_STREAM_TYPE_CONTROL, stream->type);
     EXPECT_TRUE(connection_errors.empty());
@@ -668,14 +1028,14 @@ TEST_F(CriticalStreamRegression, ControlStreamMustBeginWithSettings)
 
 TEST_F(CriticalStreamRegression, SecondSettingsFrameIsUnexpected)
 {
-    conn->peer_settings.settings_received = true;
+    conn->peer_settings.state = WTF_SETTINGS_EXCHANGED;
     Receive(Stream(2), {WTF_STREAM_TYPE_CONTROL, WTF_FRAME_SETTINGS, 0x00});
     EXPECT_EQ(std::vector<uint64_t>({WTF_H3_FRAME_UNEXPECTED}), connection_errors);
 }
 
 TEST_F(CriticalStreamRegression, WebTransportSignalIsInvalidOnControlStream)
 {
-    conn->peer_settings.settings_received = true;
+    conn->peer_settings.state = WTF_SETTINGS_EXCHANGED;
     uint8_t header[1 + sizeof(uint64_t)] = {WTF_STREAM_TYPE_CONTROL};
     auto* end = wtf_varint_encode(WTF_FRAME_BIDIR_WEBTRANSPORT_STREAM, header + 1);
     Receive(Stream(2), std::vector<uint8_t>(header, end));
@@ -790,11 +1150,12 @@ TEST_P(WebTransportPrefixRegression, FragmentedPrefixDeliversPayloadAndFin)
 
     Receive(stream, std::vector<uint8_t>(bytes, bytes + split));
     ASSERT_TRUE(children.empty());
-    EXPECT_FALSE(stream->is_webtransport);
+    EXPECT_NE(WTF_HTTP3_STREAM_MODE_WEBTRANSPORT_PENDING, stream->mode);
+    EXPECT_NE(WTF_HTTP3_STREAM_MODE_WEBTRANSPORT_TRANSFERRED, stream->mode);
 
     wtf_http3_stream_add_ref(stream);
     Receive(stream, std::vector<uint8_t>(bytes + split, end), true);
-    bool transferred = stream->callback_transferred;
+    bool transferred = stream->mode == WTF_HTTP3_STREAM_MODE_WEBTRANSPORT_TRANSFERRED;
     if (transferred) {
         connects.pop_back();
     }
@@ -821,10 +1182,9 @@ TEST_F(LifetimeRegression, FragmentedGreaseFrameKeepsBidirectionalStreamInHttp3)
     *end++ = 0; // GREASE frame with an empty payload.
 
     Receive(stream, {frame[0]});
-    EXPECT_EQ(0u, stream->flags & WTF_HTTP3_STREAM_FLAG_BIDI_HTTP3);
+    EXPECT_EQ(WTF_HTTP3_STREAM_MODE_UNDECIDED, stream->mode);
     Receive(stream, std::vector<uint8_t>(frame + 1, end));
-    EXPECT_NE(0u, stream->flags & WTF_HTTP3_STREAM_FLAG_BIDI_HTTP3);
-    EXPECT_FALSE(stream->is_webtransport);
+    EXPECT_EQ(WTF_HTTP3_STREAM_MODE_HTTP3, stream->mode);
 }
 
 TEST_F(LifetimeRegression, QueuedConnectRequestRejectsAnotherHeadersFrame)
@@ -832,7 +1192,7 @@ TEST_F(LifetimeRegression, QueuedConnectRequestRejectsAnotherHeadersFrame)
     CaptureConnectionErrors();
     auto* stream = Stream(0);
     Receive(stream, {WTF_FRAME_HEADERS, 2, 0, 0});
-    ASSERT_TRUE(stream->has_pending_connect_header_block);
+    ASSERT_NE(nullptr, stream->pending_connect_header_block);
     ASSERT_EQ(1u, conn->pending_connect_count);
     ASSERT_TRUE(connection_errors.empty());
 
@@ -848,7 +1208,7 @@ TEST_F(LifetimeRegression, ClientConnectAcceptsInterimResponsesAndCompletesOnce)
     auto* session = Session();
     auto* stream = session->connect_stream;
     session->state = WTF_SESSION_HANDSHAKING;
-    stream->flags = WTF_HTTP3_STREAM_FLAG_CLIENT_CONNECT;
+    stream->mode = WTF_HTTP3_STREAM_MODE_CLIENT_CONNECT;
     ASSERT_TRUE(wtf_qpack_init_encoder(&context, &conn->qpack));
 
     unsigned connected = 0;
@@ -890,7 +1250,7 @@ TEST_F(LifetimeRegression, ClientConnectAcceptsInterimResponsesAndCompletesOnce)
 TEST_F(LifetimeRegression, QuicStreamAvailabilityDoesNotGrantWebTransportCredit)
 {
     auto* session = Session();
-    conn->webtransport_flow_control_enabled = true;
+    conn->flow_control = WTF_FLOW_CONTROL_ENABLED;
     session->remote_max_streams_bidi = 3;
     session->remote_max_streams_uni = 2;
     QUIC_CONNECTION_EVENT available = {};
@@ -919,7 +1279,7 @@ TEST_F(LifetimeRegression, ClientSessionUsesPeerCreditReceivedDuringHandshake)
     wtf_client client = {};
     conn->role = WTF_ENDPOINT_CLIENT;
     conn->client = &client;
-    stream->flags = static_cast<wtf_http3_stream_flags_t>(WTF_HTTP3_STREAM_FLAG_CLIENT_CONNECT);
+    stream->mode = WTF_HTTP3_STREAM_MODE_CLIENT_CONNECT;
     api.GetParam = [](HQUIC, uint32_t, uint32_t* size, void* value) {
         *static_cast<uint64_t*>(value) = 8;
         *size = sizeof(uint64_t);

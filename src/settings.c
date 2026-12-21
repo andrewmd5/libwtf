@@ -5,6 +5,15 @@
 #include "utils.h"
 #include "varint.h"
 
+static void wtf_settings_set_capability(wtf_settings* settings, uint32_t capability, bool enabled)
+{
+    if (enabled) {
+        settings->capabilities |= capability;
+    } else {
+        settings->capabilities &= ~capability;
+    }
+}
+
 void wtf_settings_init(wtf_settings* settings)
 {
     if (!settings)
@@ -14,16 +23,8 @@ void wtf_settings_init(wtf_settings* settings)
     settings->max_field_section_size = 65536;
     settings->qpack_max_table_capacity = WTF_QPACK_DYNAMIC_TABLE_SIZE;
     settings->qpack_blocked_streams = WTF_QPACK_MAX_BLOCKED_STREAMS;
-    settings->h3_datagram_enabled = false;
-    settings->h3_datagram_rfc_enabled = false;
-    settings->h3_datagram_draft04_enabled = false;
-    settings->enable_connect_protocol = false;
-    settings->enable_webtransport = false;
-    settings->enable_webtransport_draft02 = false;
-    settings->enable_webtransport_draft07 = false;
-    settings->enable_webtransport_draft15 = false;
-    settings->settings_sent = false;
-    settings->settings_received = false;
+    settings->capabilities = WTF_CAP_NONE;
+    settings->state = WTF_SETTINGS_PENDING;
 }
 
 static bool wtf_settings_decode_bool(wtf_connection* conn WTF_MAYBE_UNUSED,
@@ -71,7 +72,7 @@ bool wtf_settings_send(wtf_connection* conn)
         send_ctx);
 
     if (QUIC_SUCCEEDED(status)) {
-        conn->local_settings.settings_sent = true;
+        conn->local_settings.state = WTF_SETTINGS_EXCHANGED;
         WTF_LOG_INFO(conn->context, "settings", "%s settings sent",
                      conn->role == WTF_ENDPOINT_SERVER ? "Server" : "Client");
         return true;
@@ -118,21 +119,18 @@ bool wtf_settings_decode_frame(wtf_connection* conn, const uint8_t* data, size_t
                 if (!wtf_settings_decode_bool(conn, setting_id, setting_value, &enabled)) {
                     return false;
                 }
-                conn->peer_settings.enable_connect_protocol = enabled;
+                wtf_settings_set_capability(&conn->peer_settings, WTF_CAP_CONNECT_PROTOCOL,
+                                            enabled);
                 WTF_LOG_DEBUG(conn->context, "http3", "CONNECT protocol enabled: %s",
-                              conn->peer_settings.enable_connect_protocol ? "yes" : "no");
+                              enabled ? "yes" : "no");
                 break;
             }
 
             case WTF_SETTING_WT_ENABLED_DRAFT15:
-                conn->peer_settings.enable_webtransport_draft15 = (setting_value > 0);
-                conn->peer_settings.enable_webtransport
-                    = conn->peer_settings.enable_webtransport_draft02
-                    || conn->peer_settings.enable_webtransport_draft07
-                    || conn->peer_settings.enable_webtransport_draft15;
-                WTF_LOG_TRACE(conn->context, "http3",
-                              "WebTransport draft-15 enabled: %s",
-                              conn->peer_settings.enable_webtransport_draft15 ? "yes" : "no");
+                wtf_settings_set_capability(&conn->peer_settings, WTF_CAP_WT_DRAFT15,
+                                            setting_value > 0);
+                WTF_LOG_TRACE(conn->context, "http3", "WebTransport draft-15 enabled: %s",
+                              setting_value > 0 ? "yes" : "no");
                 break;
 
             case WTF_SETTING_ENABLE_WEBTRANSPORT_DRAFT02: {
@@ -140,14 +138,9 @@ bool wtf_settings_decode_frame(wtf_connection* conn, const uint8_t* data, size_t
                 if (!wtf_settings_decode_bool(conn, setting_id, setting_value, &enabled)) {
                     return false;
                 }
-                conn->peer_settings.enable_webtransport_draft02 = enabled;
-                conn->peer_settings.enable_webtransport
-                    = conn->peer_settings.enable_webtransport_draft02
-                    || conn->peer_settings.enable_webtransport_draft07
-                    || conn->peer_settings.enable_webtransport_draft15;
-                WTF_LOG_TRACE(conn->context, "http3",
-                              "WebTransport legacy draft enabled: %s",
-                              conn->peer_settings.enable_webtransport_draft02 ? "yes" : "no");
+                wtf_settings_set_capability(&conn->peer_settings, WTF_CAP_WT_DRAFT02, enabled);
+                WTF_LOG_TRACE(conn->context, "http3", "WebTransport legacy draft enabled: %s",
+                              enabled ? "yes" : "no");
                 break;
             }
 
@@ -156,12 +149,9 @@ bool wtf_settings_decode_frame(wtf_connection* conn, const uint8_t* data, size_t
                 if (!wtf_settings_decode_bool(conn, setting_id, setting_value, &enabled)) {
                     return false;
                 }
-                conn->peer_settings.h3_datagram_rfc_enabled = enabled;
-                conn->peer_settings.h3_datagram_enabled
-                    = conn->peer_settings.h3_datagram_rfc_enabled
-                    || conn->peer_settings.h3_datagram_draft04_enabled;
+                wtf_settings_set_capability(&conn->peer_settings, WTF_CAP_H3_DATAGRAM_RFC, enabled);
                 WTF_LOG_TRACE(conn->context, "http3", "H3 datagrams enabled: %s",
-                              conn->peer_settings.h3_datagram_rfc_enabled ? "yes" : "no");
+                              enabled ? "yes" : "no");
                 break;
             }
 
@@ -170,10 +160,8 @@ bool wtf_settings_decode_frame(wtf_connection* conn, const uint8_t* data, size_t
                 if (!wtf_settings_decode_bool(conn, setting_id, setting_value, &enabled)) {
                     return false;
                 }
-                conn->peer_settings.h3_datagram_draft04_enabled = enabled;
-                conn->peer_settings.h3_datagram_enabled
-                    = conn->peer_settings.h3_datagram_rfc_enabled
-                    || conn->peer_settings.h3_datagram_draft04_enabled;
+                wtf_settings_set_capability(&conn->peer_settings, WTF_CAP_H3_DATAGRAM_DRAFT04,
+                                            enabled);
                 WTF_LOG_TRACE(conn->context, "http3", "H3 draft04 datagrams enabled: %s",
                               enabled ? "yes" : "no");
                 break;
@@ -200,11 +188,8 @@ bool wtf_settings_decode_frame(wtf_connection* conn, const uint8_t* data, size_t
                 break;
 
             case WTF_SETTING_WEBTRANSPORT_MAX_SESSIONS_DRAFT07:
-                conn->peer_settings.enable_webtransport_draft07 = (setting_value != 0);
-                conn->peer_settings.enable_webtransport
-                    = conn->peer_settings.enable_webtransport_draft02
-                    || conn->peer_settings.enable_webtransport_draft07
-                    || conn->peer_settings.enable_webtransport_draft15;
+                wtf_settings_set_capability(&conn->peer_settings, WTF_CAP_WT_DRAFT07,
+                                            setting_value != 0);
                 conn->peer_settings.webtransport_max_sessions
                     = setting_value > UINT32_MAX ? UINT32_MAX : (uint32_t)setting_value;
                 WTF_LOG_TRACE(conn->context, "http3",
@@ -270,7 +255,7 @@ bool wtf_settings_encode_frame(wtf_connection* conn, uint8_t* buffer, size_t buf
     } while (0)
 
     bool draft_auto = conn->requested_webtransport_draft == WTF_WEBTRANSPORT_DRAFT_AUTO;
-    bool draft15 = conn->reliable_reset_negotiated
+    bool draft15 = conn->reliable_reset == WTF_RELIABLE_RESET_NEGOTIATED
         && (draft_auto || conn->requested_webtransport_draft == WTF_WEBTRANSPORT_DRAFT_15);
     bool draft07 = draft_auto || conn->requested_webtransport_draft == WTF_WEBTRANSPORT_DRAFT_07;
     bool draft02 = draft_auto || conn->requested_webtransport_draft == WTF_WEBTRANSPORT_DRAFT_02;
