@@ -22,8 +22,11 @@ if(WTF_BUILD_CPP)
     target_compile_definitions(wtf_cpp_integration_tests PRIVATE
         WTF_TEST_CERT_DIR="${PROJECT_SOURCE_DIR}/certs")
     target_link_libraries(wtf_cpp_integration_tests PRIVATE WebTransport::cpp GTest::gtest_main)
+    if(WTF_EXPERIMENTAL_ICE)
+        target_link_libraries(wtf_cpp_integration_tests PRIVATE ${PLATFORM_LIBS})
+    endif()
     gtest_discover_tests(wtf_cpp_integration_tests
-        PROPERTIES LABELS "integration;cpp" TIMEOUT 15)
+        PROPERTIES LABELS "integration;cpp" TIMEOUT 30)
 endif()
 
 if(APPLE)

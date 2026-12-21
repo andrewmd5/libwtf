@@ -387,6 +387,7 @@ endif()
 
 add_library(wtf ${WTF_SOURCES})
 if(WTF_EXPERIMENTAL_ICE)
+    target_compile_definitions(wtf PUBLIC WTF_EXPERIMENTAL_ICE=1)
     target_include_directories(wtf PRIVATE ${WTF_JUICE_INCLUDE_DIR})
     target_sources(wtf PRIVATE $<TARGET_OBJECTS:wtf_private_juice>)
 endif()

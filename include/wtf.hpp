@@ -4,6 +4,7 @@
 //! @file wtf.hpp
 //! C++23 ownership and callback wrappers for the public libwtf C API.
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <concepts>
@@ -27,6 +28,9 @@
 #include <version>
 
 #include "wtf.h"
+#ifdef WTF_EXPERIMENTAL_ICE
+#include "wtf_ice.h"
+#endif
 
 #if !defined(__cpp_lib_expected) || !defined(__cpp_lib_move_only_function)
 #error "wtf.hpp requires C++23 std::expected and std::move_only_function"
@@ -97,6 +101,238 @@ enum class StreamState {
     kClosing = WTF_STREAM_CLOSING,
     kClosed = WTF_STREAM_CLOSED,
 };
+
+#ifdef WTF_EXPERIMENTAL_ICE
+//! Local endpoint role in ICE candidate nomination.
+enum class IceRole {
+    kControlling = WTF_ICE_CONTROLLING,
+    kControlled = WTF_ICE_CONTROLLED,
+};
+
+//! UDP binding policy for an ICE generation.
+enum class IceSocketMode {
+    kPerPeerSocket = WTF_ICE_PER_PEER_SOCKET,
+    kSharedSocket = WTF_ICE_SHARED_SOCKET,
+};
+
+//! Connectivity state of an ICE generation.
+enum class IceState {
+    kNew = WTF_ICE_NEW,
+    kChecking = WTF_ICE_CHECKING,
+    kConnected = WTF_ICE_CONNECTED,
+    kCompleted = WTF_ICE_COMPLETED,
+    kFailed = WTF_ICE_FAILED,
+    kClosed = WTF_ICE_CLOSED,
+};
+
+//! Best-effort classification of a local network interface.
+enum class InterfaceType {
+    kUnknown = WTF_INTERFACE_UNKNOWN,
+    kEthernet = WTF_INTERFACE_ETHERNET,
+    kWifi = WTF_INTERFACE_WIFI,
+    kCellular = WTF_INTERFACE_CELLULAR,
+    kTunnel = WTF_INTERFACE_TUNNEL,
+    kLoopback = WTF_INTERFACE_LOOPBACK,
+};
+
+//! Address family used by portable ICE endpoints.
+enum class IceAddressFamily {
+    kNone = WTF_ICE_ADDRESS_NONE,
+    kIpv4 = WTF_ICE_ADDRESS_IPV4,
+    kIpv6 = WTF_ICE_ADDRESS_IPV6,
+};
+
+//! ICE candidate type.
+enum class IceCandidateType {
+    kUnknown = WTF_ICE_CANDIDATE_UNKNOWN,
+    kHost = WTF_ICE_CANDIDATE_HOST,
+    kServerReflexive = WTF_ICE_CANDIDATE_SERVER_REFLEXIVE,
+    kPeerReflexive = WTF_ICE_CANDIDATE_PEER_REFLEXIVE,
+};
+
+//! Local candidate gathering state.
+enum class IceGatheringState {
+    kNew = WTF_ICE_GATHERING_NEW,
+    kActive = WTF_ICE_GATHERING_ACTIVE,
+    kComplete = WTF_ICE_GATHERING_COMPLETE,
+};
+
+//! Reason an ICE generation failed.
+enum class IceFailure {
+    kNone = WTF_ICE_FAILURE_NONE,
+    kBinding = WTF_ICE_FAILURE_BINDING,
+    kNoLocalCandidates = WTF_ICE_FAILURE_NO_LOCAL_CANDIDATES,
+    kChecklistExhausted = WTF_ICE_FAILURE_CHECKLIST_EXHAUSTED,
+    kConsentExpired = WTF_ICE_FAILURE_CONSENT_EXPIRED,
+    kRouteConflict = WTF_ICE_FAILURE_ROUTE_CONFLICT,
+    kInternal = WTF_ICE_FAILURE_INTERNAL,
+};
+
+//! Local gathering issue that does not necessarily stop connectivity checks.
+enum class IceGatheringIssue {
+    kStunResolutionFailed = WTF_ICE_GATHERING_STUN_RESOLUTION_FAILED,
+    kStunNoBase = WTF_ICE_GATHERING_STUN_NO_BASE,
+    kStunSendFailed = WTF_ICE_GATHERING_STUN_SEND_FAILED,
+    kStunTimeout = WTF_ICE_GATHERING_STUN_TIMEOUT,
+    kStunRejected = WTF_ICE_GATHERING_STUN_REJECTED,
+    kCandidateLimit = WTF_ICE_GATHERING_CANDIDATE_LIMIT,
+};
+
+//! Local preference applied to addresses of a given interface type.
+enum class IceInterfacePreference {
+    kDefault = WTF_ICE_INTERFACE_DEFAULT,
+    kPrefer = WTF_ICE_INTERFACE_PREFER,
+    kAvoid = WTF_ICE_INTERFACE_AVOID,
+    kExclude = WTF_ICE_INTERFACE_EXCLUDE,
+};
+
+//! Message kind for Trickle ICE signaling.
+enum class IceSignalType {
+    kDescription = WTF_ICE_DESCRIPTION,
+    kCandidate = WTF_ICE_CANDIDATE,
+    kEndOfCandidates = WTF_ICE_END_OF_CANDIDATES,
+};
+
+//! Local interface information for a candidate pair or active QUIC path.
+struct InterfaceInfo {
+    std::optional<std::uint32_t> index = std::nullopt;  //!< OS interface index, if available.
+    InterfaceType type = InterfaceType::kUnknown;
+    bool operator==(const InterfaceInfo&) const = default;
+};
+
+//! Numeric UDP endpoint. Address bytes are in network byte order.
+struct IceEndpoint {
+    IceAddressFamily family = IceAddressFamily::kNone;
+    std::array<std::uint8_t, 16> address = {};
+    std::uint16_t port = 0;      //!< UDP port in host byte order.
+    std::uint32_t scope_id = 0;  //!< IPv6 scope ID, or zero.
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return family != IceAddressFamily::kNone;
+    }
+    bool operator==(const IceEndpoint&) const = default;
+};
+
+//! Typed metadata for a direct UDP candidate.
+struct IceCandidate {
+    IceCandidateType type = IceCandidateType::kUnknown;
+    std::uint32_t priority = 0;
+    std::string foundation;
+    IceEndpoint endpoint;
+    std::optional<IceEndpoint> related = std::nullopt;
+    bool operator==(const IceCandidate&) const = default;
+};
+
+//! Snapshot of a nominated pair and the UDP endpoints used by QUIC.
+struct IcePairInfo {
+    std::uint32_t generation = 0;
+    IceRole role = IceRole::kControlling;
+    std::uint64_t priority = 0;
+    IceCandidate local_candidate;
+    IceCandidate remote_candidate;
+    IceEndpoint local_endpoint;
+    IceEndpoint remote_endpoint;
+    InterfaceInfo local_interface;
+};
+
+//! Current connectivity and gathering state of an ICE generation.
+struct IceStatus {
+    std::uint32_t generation = 0;
+    IceRole role = IceRole::kControlling;
+    IceState state = IceState::kNew;
+    IceGatheringState gathering = IceGatheringState::kNew;
+    IceFailure failure = IceFailure::kNone;
+    std::optional<Error> error = std::nullopt;
+};
+
+//! STUN connectivity and consent statistics for an ICE generation.
+struct IceStats {
+    std::uint64_t checks_sent = 0;
+    std::uint64_t check_responses_received = 0;
+    std::uint64_t consent_requests_sent = 0;
+    std::uint64_t consent_responses_received = 0;
+    std::optional<std::chrono::microseconds> last_rtt = std::nullopt;
+    std::optional<std::chrono::microseconds> consent_age = std::nullopt;
+};
+
+//! Local gathering issue details. String views expire when the callback returns.
+struct IceGatheringError {
+    IceGatheringIssue issue = IceGatheringIssue::kStunResolutionFailed;
+    Error error{.code = WTF_SUCCESS};
+    std::optional<std::string_view> stun_host = std::nullopt;
+    std::uint16_t stun_port = 0;
+    std::optional<std::uint16_t> stun_error_code = std::nullopt;
+    std::optional<IceEndpoint> local = std::nullopt;
+    std::optional<IceEndpoint> server = std::nullopt;
+};
+
+//! One rule for local interface ranking or exclusion.
+struct IceInterfaceRule {
+    InterfaceType type = InterfaceType::kUnknown;
+    IceInterfacePreference preference = IceInterfacePreference::kDefault;
+};
+
+//! Trickle ICE signaling message. Outgoing string views expire when on_signal returns.
+struct IceSignal {
+    IceSignalType type = IceSignalType::kEndOfCandidates;
+    std::string_view ufrag;
+    //! Password for kDescription, candidate attribute for kCandidate.
+    std::string_view payload;
+    //! Typed metadata populated on outgoing kCandidate signals; ignored on input.
+    std::optional<IceCandidate> candidate_info = std::nullopt;
+
+    [[nodiscard]] std::optional<std::string_view> password() const noexcept {
+        if (type != IceSignalType::kDescription) {
+            return std::nullopt;
+        }
+        return payload;
+    }
+    [[nodiscard]] std::optional<std::string_view> candidate() const noexcept {
+        if (type != IceSignalType::kCandidate) {
+            return std::nullopt;
+        }
+        return payload;
+    }
+    [[nodiscard]] static IceSignal Description(
+        std::string_view ufrag,
+        std::string_view password
+    ) noexcept {
+        return {
+            .type = IceSignalType::kDescription,
+            .ufrag = ufrag,
+            .payload = password,
+        };
+    }
+    [[nodiscard]] static IceSignal Candidate(
+        std::string_view ufrag,
+        std::string_view candidate
+    ) noexcept {
+        return {
+            .type = IceSignalType::kCandidate,
+            .ufrag = ufrag,
+            .payload = candidate,
+        };
+    }
+    [[nodiscard]] static IceSignal EndOfCandidates(std::string_view ufrag) noexcept {
+        return {
+            .type = IceSignalType::kEndOfCandidates,
+            .ufrag = ufrag,
+        };
+    }
+};
+
+//! Configuration for one ICE generation. Copied into the C library during creation.
+struct IceOptions {
+    IceRole role = IceRole::kControlling;
+    IceSocketMode socket_mode = IceSocketMode::kPerPeerSocket;
+    std::optional<std::string> bind_address = std::nullopt;
+    std::uint16_t port_min = 0;
+    std::uint16_t port_max = 0;
+    std::optional<std::string> stun_host = std::nullopt;
+    std::optional<std::uint16_t> stun_port = std::nullopt;
+    std::vector<IceInterfaceRule> interface_rules = {};
+    std::optional<std::uint16_t> max_candidate_pairs = std::nullopt;
+};
+#endif
 
 //! Borrowed receive buffers, preserving their original scatter/gather layout.
 //! The descriptors, bytes, and ranges returned by this class expire when the
@@ -402,6 +638,11 @@ class DeferredRequest;
 class ConnectionRequest;
 struct StreamHandlers;
 struct SessionHandlers;
+#ifdef WTF_EXPERIMENTAL_ICE
+class Ice;
+class IceView;
+struct IceHandlers;
+#endif
 
 namespace internal {
 
@@ -414,33 +655,67 @@ inline Result<> ResultFromStatus(wtf_result_t code) noexcept {
     return {};
 }
 
-struct ContextState {
+struct ContextState;
+struct EndpointState;
+struct StreamCallbackState;
+#ifdef WTF_EXPERIMENTAL_ICE
+struct IceCallbackState;
+inline thread_local ContextState* active_ice_context = nullptr;
+
+class IceCallbackScope {
+  public:
+    explicit IceCallbackScope(ContextState* context) noexcept
+        : previous_(std::exchange(active_ice_context, context)) {
+    }
+    ~IceCallbackScope() {
+        active_ice_context = previous_;
+    }
+    IceCallbackScope(const IceCallbackScope&) = delete;
+    IceCallbackScope& operator=(const IceCallbackScope&) = delete;
+
+  private:
+    ContextState* previous_;
+};
+#endif
+
+struct ContextState : std::enable_shared_from_this<ContextState> {
     wtf_context_t* handle = nullptr;
     std::move_only_function<void(const LogMessage&) noexcept> on_log;
+#ifdef WTF_EXPERIMENTAL_ICE
+    std::mutex ice_mutex;
+    std::unordered_map<void*, std::shared_ptr<IceCallbackState>> ice_states;
+    IceView BorrowIce(wtf_ice_t* ice) noexcept;
+    Ice AdoptIce(wtf_ice_t* ice);
+    Ice RetainIce(wtf_ice_t* ice);
+    void AddIce(std::shared_ptr<IceCallbackState> state);
+    void RemoveIce(void* token) noexcept;
+#endif
     ~ContextState() {
+#ifdef WTF_EXPERIMENTAL_ICE
+        if (active_ice_context == this) {
+            std::terminate();
+        }
+#endif
         if (handle) {
             wtf_context_destroy(handle);
         }
     }
 };
 
-struct EndpointState;
-struct StreamCallbackState;
-
-template <typename T, void (*Ref)(T*), void (*Unref)(T*)>
+template <typename T, void (*Ref)(T*), void (*Unref)(T*), typename Owner = EndpointState>
 class RetainedHandle {
   public:
     RetainedHandle() = default;
-    RetainedHandle(T* handle, std::shared_ptr<EndpointState> endpoint) noexcept
-        : handle_(handle), endpoint_(std::move(endpoint)) {
+    RetainedHandle(T* handle, std::shared_ptr<Owner> owner) noexcept
+        : handle_(handle), owner_(std::move(owner)) {
     }
     RetainedHandle(const RetainedHandle& other) noexcept
-        : handle_(other.handle_), endpoint_(other.endpoint_) {
+        : handle_(other.handle_), owner_(other.owner_) {
         Ref(handle_);
     }
     RetainedHandle(RetainedHandle&& other) noexcept
         : handle_(std::exchange(other.handle_, nullptr)),
-          endpoint_(std::move(other.endpoint_)) {
+          owner_(std::move(other.owner_)) {
     }
     RetainedHandle& operator=(RetainedHandle other) noexcept {
         swap(other);
@@ -451,18 +726,18 @@ class RetainedHandle {
     }
     void swap(RetainedHandle& other) noexcept {
         std::swap(handle_, other.handle_);
-        endpoint_.swap(other.endpoint_);
+        owner_.swap(other.owner_);
     }
     [[nodiscard]] T* get() const noexcept {
         return handle_;
     }
-    [[nodiscard]] EndpointState* endpoint() const noexcept {
-        return endpoint_.get();
+    [[nodiscard]] Owner* owner() const noexcept {
+        return owner_.get();
     }
 
   private:
     T* handle_ = nullptr;
-    std::shared_ptr<EndpointState> endpoint_;
+    std::shared_ptr<Owner> owner_;
 };
 
 inline thread_local EndpointState* active_endpoint = nullptr;
@@ -719,6 +994,21 @@ class SessionView {
         std::span<const wtf_buffer_t> buffers,
         DatagramOptions options = {}
     ) const;
+#ifdef WTF_EXPERIMENTAL_ICE
+    //! Prepare a replacement ICE generation for this session's QUIC connection.
+    [[nodiscard]] Result<Ice> PrepareIceMigration(
+        const IceOptions& options,
+        IceHandlers handlers
+    ) const;
+    //! Cancel a prepared ICE replacement for this session's connection.
+    [[nodiscard]] Result<> CancelIceMigration(IceView next) const noexcept;
+    //! @copydoc CancelIceMigration(IceView) const
+    [[nodiscard]] Result<> CancelIceMigration(const Ice& next) const noexcept;
+    //! Read the active ICE pair carrying this session.
+    [[nodiscard]] Result<IcePairInfo> IcePath() const;
+    //! Read the local network interface of this session's active QUIC path.
+    [[nodiscard]] Result<InterfaceInfo> LocalInterface() const noexcept;
+#endif
 
   private:
     friend struct internal::EndpointState;
@@ -763,7 +1053,132 @@ struct SessionHandlers {
     //! DatagramOptions::context.
     std::move_only_function<void(SessionView, DatagramCompletion) noexcept>
         on_datagram_send_state = {};
+#ifdef WTF_EXPERIMENTAL_ICE
+    //! ICE replacement path validation finished. The IceView is borrowed.
+    std::move_only_function<void(SessionView, IceView, Result<>) noexcept>
+        on_ice_migration_complete = {};
+#endif
 };
+
+#ifdef WTF_EXPERIMENTAL_ICE
+//! Borrowed ICE generation access, valid for its callback or while an owning
+//! Ice remains alive. Retain() obtains an independent application reference.
+class IceView {
+  public:
+    IceView() = default;
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return handle_ != nullptr;
+    }
+    [[nodiscard]] wtf_ice_t* native_handle() const noexcept {
+        return handle_;
+    }
+    //! Retain the C ICE generation and parent context; empty views produce empty owners.
+    [[nodiscard]] Ice Retain() const;
+    //! Start gathering candidates and emit the initial description.
+    [[nodiscard]] Result<> Start() const noexcept {
+        return internal::ResultFromStatus(wtf_ice_start(handle_));
+    }
+    //! Apply a remote Trickle ICE signaling message.
+    [[nodiscard]] Result<> ApplyRemoteSignal(const IceSignal& signal) const;
+    //! Asynchronously close this generation and any connection using it as its active path.
+    void Close() const noexcept {
+        wtf_ice_close(handle_);
+    }
+    //! Read the current connectivity and gathering state.
+    [[nodiscard]] Result<IceStatus> Status() const noexcept;
+    //! Read the nominated candidate pair for this generation.
+    [[nodiscard]] Result<IcePairInfo> NominatedPair() const;
+    //! Read STUN connectivity and consent statistics.
+    [[nodiscard]] Result<IceStats> Stats() const noexcept;
+    //! Read the local interface of a nominated generation.
+    [[nodiscard]] Result<InterfaceInfo> LocalInterface() const noexcept;
+
+  private:
+    friend struct internal::ContextState;
+    IceView(wtf_ice_t* handle, internal::ContextState* context) noexcept
+        : handle_(handle), context_(context) {
+    }
+    wtf_ice_t* handle_ = nullptr;
+    internal::ContextState* context_ = nullptr;
+};
+
+//! Callbacks for one ICE generation. Callbacks run serially on the context's
+//! ICE worker and must not throw. Destroy Context and Server outside them.
+struct IceHandlers {
+    //! Required callback for outgoing signaling. Views expire on return.
+    std::move_only_function<void(IceView, const IceSignal&) noexcept> on_signal = {};
+    //! Optional state transition callback. kFailed carries the failure error.
+    std::move_only_function<void(IceView, IceState, Result<>) noexcept> on_state = {};
+    //! Optional gathering state callback.
+    std::move_only_function<void(IceView, IceGatheringState) noexcept> on_gathering_state = {};
+    //! Optional gathering issue callback. Views expire on return.
+    std::move_only_function<void(IceView, const IceGatheringError&) noexcept>
+        on_gathering_error = {};
+};
+
+//! Retained application reference to an ICE generation and its parent context.
+//! Copying retains; moving empties; destruction releases the reference.
+//! Call Close() explicitly to stop the generation.
+class Ice {
+  public:
+    Ice() = default;
+    //! Create an ICE generation in IceState::kNew.
+    [[nodiscard]] static Result<Ice> Create(
+        const Context& context,
+        const IceOptions& options,
+        IceHandlers handlers
+    );
+    //! Parse a direct UDP RFC 8839 candidate attribute.
+    [[nodiscard]] static Result<IceCandidate> ParseCandidate(std::string_view candidate);
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return handle_.get() != nullptr;
+    }
+    [[nodiscard]] wtf_ice_t* native_handle() const noexcept {
+        return handle_.get();
+    }
+    [[nodiscard]] IceView view() const noexcept;
+    //! @copydoc IceView::Start
+    [[nodiscard]] Result<> Start() const noexcept {
+        return view().Start();
+    }
+    //! @copydoc IceView::ApplyRemoteSignal
+    [[nodiscard]] Result<> ApplyRemoteSignal(const IceSignal& signal) const {
+        return view().ApplyRemoteSignal(signal);
+    }
+    //! @copydoc IceView::Close
+    void Close() const noexcept {
+        view().Close();
+    }
+    //! @copydoc IceView::Status
+    [[nodiscard]] Result<IceStatus> Status() const noexcept {
+        return view().Status();
+    }
+    //! @copydoc IceView::NominatedPair
+    [[nodiscard]] Result<IcePairInfo> NominatedPair() const {
+        return view().NominatedPair();
+    }
+    //! @copydoc IceView::Stats
+    [[nodiscard]] Result<IceStats> Stats() const noexcept {
+        return view().Stats();
+    }
+    //! @copydoc IceView::LocalInterface
+    [[nodiscard]] Result<InterfaceInfo> LocalInterface() const noexcept {
+        return view().LocalInterface();
+    }
+
+  private:
+    friend struct internal::ContextState;
+    Ice(wtf_ice_t* handle, std::shared_ptr<internal::ContextState> context) noexcept
+        : handle_(handle, std::move(context)) {
+    }
+    internal::RetainedHandle<
+        wtf_ice_t,
+        wtf_ice_ref,
+        wtf_ice_unref,
+        internal::ContextState
+    > handle_;
+};
+#endif
 
 //! Retained application reference to a C stream and its parent context.
 //! Copying retains; moving empties the source; destruction releases the
@@ -943,6 +1358,31 @@ class Session {
     ) const {
         return view().SendDatagramBorrowed(buffers, std::move(options));
     }
+#ifdef WTF_EXPERIMENTAL_ICE
+    //! @copydoc SessionView::PrepareIceMigration
+    [[nodiscard]] Result<Ice> PrepareIceMigration(
+        const IceOptions& options,
+        IceHandlers handlers
+    ) const {
+        return view().PrepareIceMigration(options, std::move(handlers));
+    }
+    //! @copydoc SessionView::CancelIceMigration(IceView) const
+    [[nodiscard]] Result<> CancelIceMigration(IceView next) const noexcept {
+        return view().CancelIceMigration(next);
+    }
+    //! @copydoc SessionView::CancelIceMigration(const Ice&) const
+    [[nodiscard]] Result<> CancelIceMigration(const Ice& next) const noexcept {
+        return view().CancelIceMigration(next);
+    }
+    //! @copydoc SessionView::IcePath
+    [[nodiscard]] Result<IcePairInfo> IcePath() const {
+        return view().IcePath();
+    }
+    //! @copydoc SessionView::LocalInterface
+    [[nodiscard]] Result<InterfaceInfo> LocalInterface() const noexcept {
+        return view().LocalInterface();
+    }
+#endif
 
   private:
     friend struct internal::EndpointState;
@@ -1080,6 +1520,11 @@ struct EndpointState : std::enable_shared_from_this<EndpointState> {
         if (active_endpoint == this) {
             std::terminate();
         }
+#ifdef WTF_EXPERIMENTAL_ICE
+        if (active_ice_context == context.get()) {
+            std::terminate();
+        }
+#endif
         lifetime.store(Lifetime::kClosing, std::memory_order_release);
     }
     void FinishClose() noexcept {
@@ -1324,24 +1769,432 @@ inline void SessionCallback(const wtf_session_event_t* event) noexcept {
             }
             break;
         }
+        case WTF_SESSION_EVENT_ICE_MIGRATION_COMPLETE: {
+#ifdef WTF_EXPERIMENTAL_ICE
+            if (endpoint->handlers.on_ice_migration_complete) {
+                endpoint->handlers.on_ice_migration_complete(
+                    session,
+                    endpoint->context->BorrowIce(event->ice_migration_complete.ice),
+                    ResultFromStatus(event->ice_migration_complete.result)
+                );
+            }
+#endif
+            break;
+        }
     }
 }
+
+#ifdef WTF_EXPERIMENTAL_ICE
+enum class IceCallbackLifecycle {
+    kNew,
+    kGathering,
+    kTerminalWhileGathering,
+    kDone,
+};
+
+struct IceCallbackState : std::enable_shared_from_this<IceCallbackState> {
+    ContextState* context;
+    IceHandlers handlers;
+    IceCallbackLifecycle lifecycle = IceCallbackLifecycle::kNew;
+
+    IceCallbackState(ContextState* owner, IceHandlers callbacks)
+        : context(owner), handlers(std::move(callbacks)) {
+    }
+};
+
+inline InterfaceInfo ConvertInterfaceInfo(const wtf_interface_info_t& info) noexcept {
+    InterfaceInfo converted{
+        .type = static_cast<InterfaceType>(info.type),
+    };
+    if (info.index != 0) {
+        converted.index = info.index;
+    }
+    return converted;
+}
+
+inline IceEndpoint ConvertIceEndpoint(const wtf_ice_endpoint_t& endpoint) noexcept {
+    IceEndpoint converted{
+        .family = static_cast<IceAddressFamily>(endpoint.family),
+        .port = endpoint.port,
+        .scope_id = endpoint.scope_id,
+    };
+    for (std::size_t i = 0; i < converted.address.size(); ++i) {
+        converted.address[i] = endpoint.address[i];
+    }
+    return converted;
+}
+
+inline std::optional<IceEndpoint> ConvertOptionalIceEndpoint(
+    const wtf_ice_endpoint_t& endpoint
+) noexcept {
+    if (endpoint.family == WTF_ICE_ADDRESS_NONE) {
+        return std::nullopt;
+    }
+    return ConvertIceEndpoint(endpoint);
+}
+
+inline IceCandidate ConvertIceCandidate(const wtf_ice_candidate_t& candidate) {
+    return IceCandidate{
+        .type = static_cast<IceCandidateType>(candidate.type),
+        .priority = candidate.priority,
+        .foundation = std::string(candidate.foundation),
+        .endpoint = ConvertIceEndpoint(candidate.endpoint),
+        .related = ConvertOptionalIceEndpoint(candidate.related),
+    };
+}
+
+inline IcePairInfo ConvertIcePairInfo(const wtf_ice_pair_info_t& pair) {
+    return IcePairInfo{
+        .generation = pair.generation,
+        .role = static_cast<IceRole>(pair.role),
+        .priority = pair.priority,
+        .local_candidate = ConvertIceCandidate(pair.local_candidate),
+        .remote_candidate = ConvertIceCandidate(pair.remote_candidate),
+        .local_endpoint = ConvertIceEndpoint(pair.local_endpoint),
+        .remote_endpoint = ConvertIceEndpoint(pair.remote_endpoint),
+        .local_interface = ConvertInterfaceInfo(pair.local_interface),
+    };
+}
+
+inline void ContextState::AddIce(std::shared_ptr<IceCallbackState> state) {
+    std::lock_guard lock(ice_mutex);
+    ice_states.emplace(state.get(), std::move(state));
+}
+
+inline void ContextState::RemoveIce(void* token) noexcept {
+    std::shared_ptr<IceCallbackState> retired;
+    {
+        std::lock_guard lock(ice_mutex);
+        auto node = ice_states.extract(token);
+        if (!node.empty()) {
+            retired = std::move(node.mapped());
+        }
+    }
+}
+
+inline IceView ContextState::BorrowIce(wtf_ice_t* ice) noexcept {
+    return IceView(ice, this);
+}
+
+inline Ice ContextState::AdoptIce(wtf_ice_t* ice) {
+    auto owner = weak_from_this().lock();
+    if (!owner) {
+        wtf_ice_unref(ice);
+        return {};
+    }
+    return Ice(ice, std::move(owner));
+}
+
+inline Ice ContextState::RetainIce(wtf_ice_t* ice) {
+    auto owner = weak_from_this().lock();
+    if (!owner) {
+        return {};
+    }
+    wtf_ice_ref(ice);
+    return Ice(ice, std::move(owner));
+}
+
+inline void IceSignalCallback(
+    wtf_ice_t* ice,
+    const wtf_ice_signal_t* raw,
+    void* user_context
+) noexcept {
+    auto state = static_cast<IceCallbackState*>(user_context)->shared_from_this();
+    IceCallbackScope scope(state->context);
+    if (!state->handlers.on_signal || !raw) {
+        return;
+    }
+    IceSignal signal{
+        .type = static_cast<IceSignalType>(raw->type),
+        .ufrag = raw->ufrag ? std::string_view(raw->ufrag) : std::string_view{},
+    };
+    if (raw->type == WTF_ICE_DESCRIPTION && raw->password != nullptr) {
+        signal.payload = std::string_view(raw->password);
+    } else if (raw->type == WTF_ICE_CANDIDATE) {
+        if (raw->candidate != nullptr) {
+            signal.payload = std::string_view(raw->candidate);
+        }
+        if (raw->candidate_info != nullptr) {
+            signal.candidate_info = ConvertIceCandidate(*raw->candidate_info);
+        }
+    }
+    state->handlers.on_signal(state->context->BorrowIce(ice), signal);
+}
+
+inline void IceStateCallback(
+    wtf_ice_t* ice,
+    wtf_ice_state_t raw_state,
+    wtf_result_t raw_result,
+    void* user_context
+) noexcept {
+    auto state = static_cast<IceCallbackState*>(user_context)->shared_from_this();
+    IceCallbackScope scope(state->context);
+    if (state->handlers.on_state) {
+        state->handlers.on_state(
+            state->context->BorrowIce(ice),
+            static_cast<IceState>(raw_state),
+            ResultFromStatus(raw_result)
+        );
+    }
+    if (raw_state == WTF_ICE_FAILED || raw_state == WTF_ICE_CLOSED) {
+        if (state->lifecycle == IceCallbackLifecycle::kGathering) {
+            state->lifecycle = IceCallbackLifecycle::kTerminalWhileGathering;
+        } else {
+            state->lifecycle = IceCallbackLifecycle::kDone;
+            state->context->RemoveIce(state.get());
+        }
+    }
+}
+
+inline void IceGatheringStateCallback(
+    wtf_ice_t* ice,
+    wtf_ice_gathering_state_t raw_state,
+    void* user_context
+) noexcept {
+    auto state = static_cast<IceCallbackState*>(user_context)->shared_from_this();
+    IceCallbackScope scope(state->context);
+    if (state->handlers.on_gathering_state) {
+        state->handlers.on_gathering_state(
+            state->context->BorrowIce(ice),
+            static_cast<IceGatheringState>(raw_state)
+        );
+    }
+    if (raw_state == WTF_ICE_GATHERING_ACTIVE) {
+        if (state->lifecycle == IceCallbackLifecycle::kNew) {
+            state->lifecycle = IceCallbackLifecycle::kGathering;
+        }
+    } else if (raw_state == WTF_ICE_GATHERING_COMPLETE) {
+        if (state->lifecycle == IceCallbackLifecycle::kTerminalWhileGathering) {
+            state->lifecycle = IceCallbackLifecycle::kDone;
+            state->context->RemoveIce(state.get());
+        } else if (state->lifecycle == IceCallbackLifecycle::kGathering) {
+            state->lifecycle = IceCallbackLifecycle::kNew;
+        }
+    }
+}
+
+inline void IceGatheringErrorCallback(
+    wtf_ice_t* ice,
+    const wtf_ice_gathering_error_t* raw,
+    void* user_context
+) noexcept {
+    auto state = static_cast<IceCallbackState*>(user_context)->shared_from_this();
+    IceCallbackScope scope(state->context);
+    if (!state->handlers.on_gathering_error || !raw) {
+        return;
+    }
+    IceGatheringError error{
+        .issue = static_cast<IceGatheringIssue>(raw->issue),
+        .error = Error{.code = raw->result},
+        .stun_port = raw->stun_port,
+        .local = ConvertOptionalIceEndpoint(raw->local),
+        .server = ConvertOptionalIceEndpoint(raw->server),
+    };
+    if (raw->stun_host != nullptr) {
+        error.stun_host = std::string_view(raw->stun_host);
+    }
+    if (raw->stun_error_code != 0) {
+        error.stun_error_code = raw->stun_error_code;
+    }
+    state->handlers.on_gathering_error(state->context->BorrowIce(ice), error);
+}
+
+inline bool ValidIceOptions(const IceOptions& options) noexcept {
+    if (options.stun_port && *options.stun_port == 0) {
+        return false;
+    }
+    if (options.max_candidate_pairs && *options.max_candidate_pairs == 0) {
+        return false;
+    }
+    if (options.bind_address && options.bind_address->find('\0') != std::string::npos) {
+        return false;
+    }
+    if (options.stun_host && options.stun_host->find('\0') != std::string::npos) {
+        return false;
+    }
+    return true;
+}
+
+template <typename CreateFn>
+Result<Ice> CreateIceImpl(
+    ContextState& context,
+    const IceOptions& options,
+    IceHandlers handlers,
+    CreateFn&& create
+) {
+    if (!ValidIceOptions(options)) {
+        return std::unexpected(Error{
+            .code = WTF_ERROR_INVALID_PARAMETER,
+        });
+    }
+    auto state = std::make_shared<IceCallbackState>(&context, std::move(handlers));
+    std::vector<wtf_ice_interface_rule_t> rules;
+    rules.reserve(options.interface_rules.size());
+    for (const auto& rule : options.interface_rules) {
+        rules.push_back({
+            .type = static_cast<wtf_interface_type_t>(std::to_underlying(rule.type)),
+            .preference =
+                static_cast<wtf_ice_interface_preference_t>(std::to_underlying(rule.preference)),
+        });
+    }
+    wtf_ice_config_t config{
+        .role = static_cast<wtf_ice_role_t>(std::to_underlying(options.role)),
+        .socket_mode = static_cast<wtf_ice_socket_mode_t>(std::to_underlying(options.socket_mode)),
+        .bind_address = options.bind_address ? options.bind_address->c_str() : nullptr,
+        .port_min = options.port_min,
+        .port_max = options.port_max,
+        .stun_host = options.stun_host ? options.stun_host->c_str() : nullptr,
+        .stun_port = options.stun_port.value_or(0),
+        .on_signal = state->handlers.on_signal ? IceSignalCallback : nullptr,
+        .on_state = IceStateCallback,
+        .user_context = state.get(),
+        .interface_rules = rules.empty() ? nullptr : rules.data(),
+        .interface_rule_count = rules.size(),
+        .max_candidate_pairs = options.max_candidate_pairs.value_or(0),
+        .on_gathering_state = IceGatheringStateCallback,
+        .on_gathering_error =
+            state->handlers.on_gathering_error ? IceGatheringErrorCallback : nullptr,
+    };
+    context.AddIce(state);
+    wtf_ice_t* handle = nullptr;
+    auto result = create(&config, &handle);
+    if (result != WTF_SUCCESS) {
+        context.RemoveIce(state.get());
+        return std::unexpected(Error{
+            .code = result,
+        });
+    }
+    return context.AdoptIce(handle);
+}
+#endif
 
 }  // namespace internal
 
 inline StreamView Stream::view() const noexcept {
-    if (handle_.endpoint() == nullptr) {
+    if (handle_.owner() == nullptr) {
         return {};
     }
-    return handle_.endpoint()->BorrowStream(handle_.get());
+    return handle_.owner()->BorrowStream(handle_.get());
 }
 
 inline SessionView Session::view() const noexcept {
-    if (handle_.endpoint() == nullptr) {
+    if (handle_.owner() == nullptr) {
         return {};
     }
-    return handle_.endpoint()->BorrowSession(handle_.get());
+    return handle_.owner()->BorrowSession(handle_.get());
 }
+
+#ifdef WTF_EXPERIMENTAL_ICE
+inline IceView Ice::view() const noexcept {
+    if (handle_.owner() == nullptr) {
+        return {};
+    }
+    return handle_.owner()->BorrowIce(handle_.get());
+}
+
+inline Ice IceView::Retain() const {
+    if (!handle_ || !context_) {
+        return {};
+    }
+    return context_->RetainIce(handle_);
+}
+
+inline Result<> IceView::ApplyRemoteSignal(const IceSignal& signal) const {
+    if (signal.ufrag.find('\0') != std::string_view::npos ||
+        signal.payload.find('\0') != std::string_view::npos) {
+        return std::unexpected(Error{
+            .code = WTF_ERROR_INVALID_PARAMETER,
+        });
+    }
+    const std::string ufrag(signal.ufrag);
+    std::string payload;
+    wtf_ice_signal_t native{
+        .type = static_cast<wtf_ice_signal_type_t>(std::to_underlying(signal.type)),
+        .ufrag = ufrag.c_str(),
+    };
+    if (signal.type == IceSignalType::kDescription) {
+        payload = std::string(signal.payload);
+        native.password = payload.c_str();
+    } else if (signal.type == IceSignalType::kCandidate) {
+        payload = std::string(signal.payload);
+        native.candidate = payload.c_str();
+    }
+    return internal::ResultFromStatus(wtf_ice_apply_remote_signal(handle_, &native));
+}
+
+inline Result<IceStatus> IceView::Status() const noexcept {
+    wtf_ice_status_t raw{};
+    auto result = internal::ResultFromStatus(wtf_ice_get_status(handle_, &raw));
+    if (!result) {
+        return std::unexpected(result.error());
+    }
+    IceStatus status{
+        .generation = raw.generation,
+        .role = static_cast<IceRole>(raw.role),
+        .state = static_cast<IceState>(raw.state),
+        .gathering = static_cast<IceGatheringState>(raw.gathering),
+        .failure = static_cast<IceFailure>(raw.failure),
+    };
+    if (raw.result != WTF_SUCCESS) {
+        status.error = Error{.code = raw.result};
+    }
+    return status;
+}
+
+inline Result<IcePairInfo> IceView::NominatedPair() const {
+    wtf_ice_pair_info_t raw{};
+    auto result = internal::ResultFromStatus(wtf_ice_get_nominated_pair(handle_, &raw));
+    if (!result) {
+        return std::unexpected(result.error());
+    }
+    return internal::ConvertIcePairInfo(raw);
+}
+
+inline Result<IceStats> IceView::Stats() const noexcept {
+    wtf_ice_stats_t raw{};
+    auto result = internal::ResultFromStatus(wtf_ice_get_stats(handle_, &raw));
+    if (!result) {
+        return std::unexpected(result.error());
+    }
+    IceStats stats{
+        .checks_sent = raw.checks_sent,
+        .check_responses_received = raw.check_responses_received,
+        .consent_requests_sent = raw.consent_requests_sent,
+        .consent_responses_received = raw.consent_responses_received,
+    };
+    if (raw.last_rtt_us != WTF_ICE_STAT_UNAVAILABLE) {
+        stats.last_rtt = std::chrono::microseconds(raw.last_rtt_us);
+    }
+    if (raw.consent_age_us != WTF_ICE_STAT_UNAVAILABLE) {
+        stats.consent_age = std::chrono::microseconds(raw.consent_age_us);
+    }
+    return stats;
+}
+
+inline Result<InterfaceInfo> IceView::LocalInterface() const noexcept {
+    wtf_interface_info_t raw{};
+    auto result = internal::ResultFromStatus(wtf_ice_get_local_interface(handle_, &raw));
+    if (!result) {
+        return std::unexpected(result.error());
+    }
+    return internal::ConvertInterfaceInfo(raw);
+}
+
+inline Result<IceCandidate> Ice::ParseCandidate(std::string_view candidate) {
+    if (candidate.find('\0') != std::string_view::npos) {
+        return std::unexpected(Error{
+            .code = WTF_ERROR_INVALID_PARAMETER,
+        });
+    }
+    const std::string terminated(candidate);
+    wtf_ice_candidate_t raw{};
+    auto result = internal::ResultFromStatus(wtf_ice_parse_candidate(terminated.c_str(), &raw));
+    if (!result) {
+        return std::unexpected(result.error());
+    }
+    return internal::ConvertIceCandidate(raw);
+}
+#endif
 
 inline Stream StreamView::Retain() const {
     if (!handle_ || !endpoint_) {
@@ -1629,6 +2482,55 @@ inline Result<> SessionView::SendDatagramBorrowed(
     return internal::SubmitDatagram(*this, *endpoint_, buffers, std::move(operation));
 }
 
+#ifdef WTF_EXPERIMENTAL_ICE
+inline Result<Ice> SessionView::PrepareIceMigration(
+    const IceOptions& options,
+    IceHandlers handlers
+) const {
+    if (!handle_ || !endpoint_ || !endpoint_->open()) {
+        return std::unexpected(Error{
+            .code = WTF_ERROR_INVALID_STATE,
+        });
+    }
+    return internal::CreateIceImpl(
+        *endpoint_->context,
+        options,
+        std::move(handlers),
+        [this](const wtf_ice_config_t* config, wtf_ice_t** out) noexcept {
+            return wtf_session_prepare_ice_migration(handle_, config, out);
+        }
+    );
+}
+
+inline Result<> SessionView::CancelIceMigration(IceView next) const noexcept {
+    return internal::ResultFromStatus(
+        wtf_session_cancel_ice_migration(handle_, next.native_handle())
+    );
+}
+
+inline Result<> SessionView::CancelIceMigration(const Ice& next) const noexcept {
+    return CancelIceMigration(next.view());
+}
+
+inline Result<IcePairInfo> SessionView::IcePath() const {
+    wtf_ice_pair_info_t raw{};
+    auto result = internal::ResultFromStatus(wtf_session_get_ice_path(handle_, &raw));
+    if (!result) {
+        return std::unexpected(result.error());
+    }
+    return internal::ConvertIcePairInfo(raw);
+}
+
+inline Result<InterfaceInfo> SessionView::LocalInterface() const noexcept {
+    wtf_interface_info_t raw{};
+    auto result = internal::ResultFromStatus(wtf_session_get_local_interface(handle_, &raw));
+    if (!result) {
+        return std::unexpected(result.error());
+    }
+    return internal::ConvertInterfaceInfo(raw);
+}
+#endif
+
 //! Move-only owner of an asynchronous connection decision.
 //! Accept() and Reject() consume the pending decision. Destruction rejects an
 //! unanswered request. The retained C handle and context survive endpoint
@@ -1758,6 +2660,19 @@ class ConnectionRequest {
             request_->address_length,
         };
     }
+#ifdef WTF_EXPERIMENTAL_ICE
+    //! Return the retained ICE generation associated with this CONNECT request.
+    [[nodiscard]] Result<Ice> ice() const {
+        wtf_ice_t* handle = nullptr;
+        auto result = internal::ResultFromStatus(
+            wtf_connection_request_get_ice(request_, &handle)
+        );
+        if (!result) {
+            return std::unexpected(result.error());
+        }
+        return endpoint_->context->AdoptIce(handle);
+    }
+#endif
     //! Copy a response header. After Defer(), add headers through
     //! DeferredRequest.
     [[nodiscard]] Result<> AddHeader(std::string_view name, std::string_view value) const {
@@ -1915,8 +2830,36 @@ class Context {
 
   private:
     friend struct internal::EndpointState;
+#ifdef WTF_EXPERIMENTAL_ICE
+    friend class Ice;
+#endif
     std::shared_ptr<internal::ContextState> state_;
 };
+
+#ifdef WTF_EXPERIMENTAL_ICE
+inline Result<Ice> Ice::Create(
+    const Context& context,
+    const IceOptions& options,
+    IceHandlers handlers
+) {
+    if (!context) {
+        return std::unexpected(Error{
+            .code = WTF_ERROR_INVALID_PARAMETER,
+        });
+    }
+    return internal::CreateIceImpl(
+        *context.state_,
+        options,
+        std::move(handlers),
+        [native = context.native_handle()](
+            const wtf_ice_config_t* config,
+            wtf_ice_t** out
+        ) noexcept {
+            return wtf_ice_create(native, config, out);
+        }
+    );
+}
+#endif
 
 inline std::shared_ptr<internal::EndpointState> internal::EndpointState::Create(
     const Context& context,
@@ -1962,6 +2905,114 @@ class Client {
         const Context& context,
         const ClientOptions& options,
         SessionHandlers handlers = {}
+    ) {
+        return CreateImpl(
+            context,
+            options,
+            std::move(handlers),
+            [](wtf_context_t* native_ctx, const wtf_client_config_t* config, wtf_client_t** out) noexcept {
+                return wtf_client_create(native_ctx, config, out);
+            }
+        );
+    }
+#ifdef WTF_EXPERIMENTAL_ICE
+    //! Configure a client that dials over a nominated ICE generation.
+    [[nodiscard]] static Result<Client> CreateIce(
+        const Context& context,
+        const ClientOptions& options,
+        IceView ice,
+        SessionHandlers handlers = {}
+    ) {
+        return CreateImpl(
+            context,
+            options,
+            std::move(handlers),
+            [native_ice = ice.native_handle()](
+                wtf_context_t* native_ctx,
+                const wtf_client_config_t* config,
+                wtf_client_t** out
+            ) noexcept {
+                return wtf_client_create_ice(native_ctx, config, native_ice, out);
+            }
+        );
+    }
+    //! @copydoc CreateIce(const Context&, const ClientOptions&, IceView, SessionHandlers)
+    [[nodiscard]] static Result<Client> CreateIce(
+        const Context& context,
+        const ClientOptions& options,
+        const Ice& ice,
+        SessionHandlers handlers = {}
+    ) {
+        return CreateIce(context, options, ice.view(), std::move(handlers));
+    }
+    //! Submit QUIC path validation for a nominated replacement generation.
+    [[nodiscard]] Result<> MigrateIce(IceView next) const noexcept {
+        return internal::ResultFromStatus(wtf_client_migrate_ice(handle_, next.native_handle()));
+    }
+    //! @copydoc MigrateIce(IceView) const
+    [[nodiscard]] Result<> MigrateIce(const Ice& next) const noexcept {
+        return MigrateIce(next.view());
+    }
+#endif
+    //! Return whether this owner contains a client, regardless of connection
+    //! state.
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return handle_ != nullptr;
+    }
+    //! Borrow the native client; do not destroy it or replace wrapper callbacks.
+    [[nodiscard]] wtf_client_t* native_handle() const noexcept {
+        return handle_;
+    }
+    //! Return the current C client lifecycle state.
+    [[nodiscard]] std::optional<wtf_client_state_t> state() const noexcept {
+        if (handle_ == nullptr) {
+            return std::nullopt;
+        }
+        return wtf_client_get_state(handle_);
+    }
+    //! Begin an asynchronous session and return its retained handle.
+    //! Success means setup started; on_connected reports CONNECT completion.
+    //! Callbacks may run before Open() returns.
+    [[nodiscard]] Result<Session> Open() const {
+        if (!handle_ || !endpoint_->open()) {
+            return std::unexpected(Error{
+                .code = WTF_ERROR_INVALID_STATE,
+            });
+        }
+        wtf_session_t* session = nullptr;
+        auto result = wtf_client_open(handle_, &session);
+        if (result != WTF_SUCCESS) {
+            return std::unexpected(Error{
+                .code = result,
+            });
+        }
+        return endpoint_->AdoptSession(session);
+    }
+    //! Close the client's connection with an application code and copied reason.
+    [[nodiscard]] Result<> Disconnect(std::uint32_t code = 0, std::string_view reason = {}) const {
+        const std::string terminated(reason);
+        return internal::ResultFromStatus(
+            wtf_client_disconnect(handle_, code, terminated.c_str())
+        );
+    }
+    //! Destroy the native client and release handlers; the owner becomes empty.
+    //! Invoke outside callbacks, with other application users synchronized.
+    void Reset() noexcept {
+        if (handle_) {
+            endpoint_->BeginClose();
+            wtf_client_destroy(std::exchange(handle_, nullptr));
+            endpoint_->FinishClose();
+            endpoint_.reset();
+        }
+    }
+
+  private:
+    template <typename CreateFn>
+    static Result<Client> CreateImpl(
+        const Context& context,
+        const ClientOptions& options,
+        SessionHandlers handlers,
+        CreateFn&& create
     ) {
         if (!context || !internal::ValidTransportOptions(options.transport)) {
             return std::unexpected(Error{
@@ -2016,7 +3067,7 @@ class Client {
         }
         internal::ApplyTransportOptions(options.transport, config);
         wtf_client_t* handle = nullptr;
-        auto result = wtf_client_create(context.native_handle(), &config, &handle);
+        auto result = create(context.native_handle(), &config, &handle);
         if (result != WTF_SUCCESS) {
             return std::unexpected(Error{
                 .code = result,
@@ -2027,59 +3078,7 @@ class Client {
         client.endpoint_ = std::move(endpoint);
         return client;
     }
-    //! Return whether this owner contains a client, regardless of connection
-    //! state.
-    [[nodiscard]] explicit operator bool() const noexcept {
-        return handle_ != nullptr;
-    }
-    //! Borrow the native client; do not destroy it or replace wrapper callbacks.
-    [[nodiscard]] wtf_client_t* native_handle() const noexcept {
-        return handle_;
-    }
-    //! Return the current C client lifecycle state.
-    [[nodiscard]] std::optional<wtf_client_state_t> state() const noexcept {
-        if (handle_ == nullptr) {
-            return std::nullopt;
-        }
-        return wtf_client_get_state(handle_);
-    }
-    //! Begin an asynchronous session and return its retained handle.
-    //! Success means setup started; on_connected reports CONNECT completion.
-    //! Callbacks may run before Open() returns.
-    [[nodiscard]] Result<Session> Open() const {
-        if (!handle_ || !endpoint_->open()) {
-            return std::unexpected(Error{
-                .code = WTF_ERROR_INVALID_STATE,
-            });
-        }
-        wtf_session_t* session = nullptr;
-        auto result = wtf_client_open(handle_, &session);
-        if (result != WTF_SUCCESS) {
-            return std::unexpected(Error{
-                .code = result,
-            });
-        }
-        return endpoint_->AdoptSession(session);
-    }
-    //! Close the client's connection with an application code and copied reason.
-    [[nodiscard]] Result<> Disconnect(std::uint32_t code = 0, std::string_view reason = {}) const {
-        const std::string terminated(reason);
-        return internal::ResultFromStatus(
-            wtf_client_disconnect(handle_, code, terminated.c_str())
-        );
-    }
-    //! Destroy the native client and release handlers; the owner becomes empty.
-    //! Invoke outside callbacks, with other application users synchronized.
-    void Reset() noexcept {
-        if (handle_) {
-            endpoint_->BeginClose();
-            wtf_client_destroy(std::exchange(handle_, nullptr));
-            endpoint_->FinishClose();
-            endpoint_.reset();
-        }
-    }
 
-  private:
     wtf_client_t* handle_ = nullptr;
     std::shared_ptr<internal::EndpointState> endpoint_;
 };
@@ -2196,6 +3195,16 @@ class Server {
     [[nodiscard]] Result<> Start() const noexcept {
         return internal::ResultFromStatus(wtf_server_start(handle_));
     }
+#ifdef WTF_EXPERIMENTAL_ICE
+    //! Attach a controlled ICE generation before starting it.
+    [[nodiscard]] Result<> AttachIce(IceView ice) const noexcept {
+        return internal::ResultFromStatus(wtf_server_attach_ice(handle_, ice.native_handle()));
+    }
+    //! @copydoc AttachIce(IceView) const
+    [[nodiscard]] Result<> AttachIce(const Ice& ice) const noexcept {
+        return AttachIce(ice.view());
+    }
+#endif
     //! Stop accepting connections according to the C server's graceful-stop
     //! behavior.
     [[nodiscard]] Result<> Stop() const noexcept {
